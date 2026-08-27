@@ -1,8 +1,8 @@
+import base64
 import json
 import logging
 
 from google import genai
-from google.genai import types
 
 from . import config
 from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_context
@@ -10,6 +10,18 @@ from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_c
 logger = logging.getLogger("gemini_service")
 
 _client: genai.Client | None = None
+
+# Google 2026-yil avgustida eski "gemini-2.5-flash" / Models API'ni yangi foydalanuvchilar
+# uchun yopib, "Interactions API" + yangi model nomlariga o'tkazdi.
+# "gemini-flash-latest" - Google'ning doimo eng so'nggi barqaror Flash modeliga ishora
+# qiluvchi barqaror taxallus (alias) - model raqamlari o'zgarsa ham kod buzilmaydi.
+TEXT_MODEL = "gemini-flash-latest"
+IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2" - rasm uchun hozircha taxallus yo'q
+
+
+def _check_interaction(interaction) -> None:
+    if getattr(interaction, "status", None) == "failed":
+        raise RuntimeError(f"Gemini xatosi: {interaction.errors}")
 
 
 def get_client() -> genai.Client:
@@ -69,16 +81,17 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
     prompt = _build_prompt(idea_text, context_block, regenerate_note)
 
     client = get_client()
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=POST_SCHEMA,
-            temperature=0.9 if regenerate_note else 0.7,
-        ),
+    interaction = client.interactions.create(
+        model=TEXT_MODEL,
+        input=prompt,
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": POST_SCHEMA,
+        },
     )
-    data = json.loads(response.text)
+    _check_interaction(interaction)
+    data = json.loads(interaction.output_text)
     return data
 
 
@@ -88,11 +101,11 @@ def generate_image(image_prompt: str) -> bytes:
         f"{image_prompt}. Professional, premium look, no text or letters anywhere in the image, "
         f"clean composition, suitable as a Telegram channel post cover image."
     )
-    response = client.models.generate_content(
-        model="gemini-2.5-flash-image",
-        contents=full_prompt,
+    interaction = client.interactions.create(
+        model=IMAGE_MODEL,
+        input=full_prompt,
     )
-    for part in response.candidates[0].content.parts:
-        if getattr(part, "inline_data", None) is not None:
-            return part.inline_data.data
+    _check_interaction(interaction)
+    if getattr(interaction, "output_image", None) is not None:
+        return base64.b64decode(interaction.output_image.data)
     raise RuntimeError("Gemini rasm qaytarmadi")
