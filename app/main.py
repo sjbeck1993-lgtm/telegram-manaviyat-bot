@@ -1,0 +1,203 @@
+import logging
+
+from fastapi import FastAPI, Request, HTTPException
+from starlette.concurrency import run_in_threadpool
+
+from . import config, db, telegram_service, gemini_service
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("main")
+
+app = FastAPI()
+
+
+@app.get("/")
+async def health():
+    return {"status": "ok"}
+
+
+@app.on_event("startup")
+async def on_startup():
+    await db.get_pool()  # jadval mavjudligini tekshiradi/yaratadi
+    if config.RENDER_EXTERNAL_URL:
+        webhook_url = f"{config.RENDER_EXTERNAL_URL}/webhook/{config.WEBHOOK_SECRET}"
+        try:
+            result = await telegram_service.set_webhook(webhook_url)
+            logger.info("Webhook o'rnatildi: %s", result)
+        except Exception as e:
+            logger.error("Webhook o'rnatishda xatolik: %s", e)
+
+
+def _is_admin(user_id: int) -> bool:
+    return user_id in config.ADMIN_IDS
+
+
+async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate_note: str = ""):
+    data = await run_in_threadpool(gemini_service.generate_post, idea_text, regenerate_note)
+    image_bytes = await run_in_threadpool(gemini_service.generate_image, data["image_prompt"])
+
+    post_id = await db.create_post(
+        idea_text=idea_text,
+        rubrika=data["rubrika"],
+        post_text=data["post_text"],
+        image_prompt=data["image_prompt"],
+        image_bytes=image_bytes,
+        created_by=created_by,
+        delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
+    )
+
+    caption = f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}"
+    message_ids = {}
+    for admin_id in config.ADMIN_IDS:
+        try:
+            result = await telegram_service.send_photo(
+                admin_id, image_bytes, caption, telegram_service.cancel_regen_keyboard(post_id)
+            )
+            message_ids[str(admin_id)] = result["message_id"]
+        except Exception as e:
+            logger.error("Admin %s ga yuborishda xatolik: %s", admin_id, e)
+    await db.set_admin_message_ids(post_id, message_ids)
+
+
+async def _regenerate_and_update(post_id: int):
+    post = await db.get_post(post_id)
+    if post is None or post["status"] != "pending":
+        return None
+
+    regenerate_note = (
+        "MUHIM: bu qayta yaratish so'rovi. Oldingi variantdan sezilarli farq qiladigan, "
+        "yangi burchakdan yozilgan variant tayyorla (mavzuni takrorlama, faqat ifodani o'zgartir)."
+    )
+    data = await run_in_threadpool(gemini_service.generate_post, post["idea_text"], regenerate_note)
+    image_bytes = await run_in_threadpool(gemini_service.generate_image, data["image_prompt"])
+
+    await db.update_post_content(
+        post_id=post_id,
+        rubrika=data["rubrika"],
+        post_text=data["post_text"],
+        image_prompt=data["image_prompt"],
+        image_bytes=image_bytes,
+        delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
+    )
+
+    caption = f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}"
+    message_ids = post["admin_message_ids"] or {}
+    for chat_id_str, message_id in message_ids.items():
+        try:
+            await telegram_service.edit_message_media(
+                int(chat_id_str), message_id, image_bytes, caption,
+                telegram_service.cancel_regen_keyboard(post_id),
+            )
+        except Exception as e:
+            logger.error("Regenerate xabarini yangilashda xatolik: %s", e)
+    return data
+
+
+@app.post("/webhook/{secret}")
+async def webhook(secret: str, request: Request):
+    if secret != config.WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    update = await request.json()
+
+    if "message" in update:
+        msg = update["message"]
+        sender_id = msg.get("from", {}).get("id")
+        text = msg.get("text", "")
+
+        if not text:
+            return {"ok": True}
+
+        if text.startswith("/start"):
+            await telegram_service.send_message(
+                sender_id,
+                "Salom! Menga post g'oyasini yozing - men uni tahlil qilib, rasm bilan tayyor "
+                "post ko'rinishida sizga yuboraman. 1 soat ichida hech narsa qilmasangiz, "
+                "post avtomatik ravishda kanalga joylanadi.",
+            )
+            return {"ok": True}
+
+        if not _is_admin(sender_id):
+            await telegram_service.send_message(sender_id, "Kechirasiz, sizda bu botdan foydalanish huquqi yo'q.")
+            return {"ok": True}
+
+        await telegram_service.send_message(sender_id, "⏳ G'oyangiz qabul qilindi, post tayyorlanmoqda...")
+        try:
+            await _generate_and_send_preview(text, sender_id)
+        except Exception as e:
+            logger.exception("Post yaratishda xatolik")
+            await telegram_service.send_message(sender_id, f"Xatolik yuz berdi: {e}")
+        return {"ok": True}
+
+    if "callback_query" in update:
+        cq = update["callback_query"]
+        sender_id = cq["from"]["id"]
+        data = cq.get("data", "")
+
+        if not _is_admin(sender_id):
+            await telegram_service.answer_callback_query(cq["id"], "Ruxsat yo'q")
+            return {"ok": True}
+
+        if ":" not in data:
+            await telegram_service.answer_callback_query(cq["id"])
+            return {"ok": True}
+
+        action, post_id_str = data.split(":", 1)
+        post_id = int(post_id_str)
+        post = await db.get_post(post_id)
+
+        if post is None:
+            await telegram_service.answer_callback_query(cq["id"], "Post topilmadi")
+            return {"ok": True}
+
+        if post["status"] != "pending":
+            await telegram_service.answer_callback_query(cq["id"], "Bu post bo'yicha qaror allaqachon qabul qilingan")
+            return {"ok": True}
+
+        if action == "cancel":
+            await db.set_status(post_id, "cancelled")
+            caption = f"❌ <b>Bekor qilindi</b>\n\n{post['post_text']}"
+            message_ids = post["admin_message_ids"] or {}
+            for chat_id_str, message_id in message_ids.items():
+                try:
+                    await telegram_service.edit_message_caption(int(chat_id_str), message_id, caption, None)
+                except Exception:
+                    pass
+            await telegram_service.answer_callback_query(cq["id"], "Bekor qilindi")
+
+        elif action == "regen":
+            await telegram_service.answer_callback_query(cq["id"], "Qayta yaratilmoqda...")
+            try:
+                await _regenerate_and_update(post_id)
+            except Exception as e:
+                logger.exception("Regenerate xatolik")
+
+        return {"ok": True}
+
+    return {"ok": True}
+
+
+@app.get("/cron/{secret}")
+async def cron_check(secret: str):
+    if secret != config.CRON_SECRET:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    due_posts = await db.get_due_posts()
+    published = []
+    for post in due_posts:
+        try:
+            await telegram_service.send_photo(config.TELEGRAM_CHANNEL, post["image_bytes"], post["post_text"])
+            await db.mark_published(post["id"])
+            published.append(post["id"])
+
+            note = f"✅ <b>Avtomatik joylandi</b>\n\n{post['post_text']}"
+            message_ids = post["admin_message_ids"] or {}
+            for chat_id_str, message_id in message_ids.items():
+                try:
+                    await telegram_service.edit_message_caption(int(chat_id_str), message_id, note, None)
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.exception("Postni joylashda xatolik: %s", post["id"])
+
+    return {"checked": len(due_posts), "published": published}

@@ -1,0 +1,105 @@
+import json
+import asyncpg
+from datetime import datetime, timedelta, timezone
+
+from . import config
+
+_pool: asyncpg.Pool | None = None
+
+
+async def get_pool() -> asyncpg.Pool:
+    global _pool
+    if _pool is None:
+        _pool = await asyncpg.create_pool(config.DATABASE_URL, min_size=1, max_size=5)
+        await _init_schema(_pool)
+    return _pool
+
+
+async def _init_schema(pool: asyncpg.Pool):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS posts (
+                id SERIAL PRIMARY KEY,
+                idea_text TEXT NOT NULL,
+                rubrika TEXT,
+                post_text TEXT,
+                image_prompt TEXT,
+                image_bytes BYTEA,
+                admin_message_ids JSONB DEFAULT '{}'::jsonb,
+                status TEXT NOT NULL DEFAULT 'pending',  -- pending | cancelled | published | error
+                created_by BIGINT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                publish_at TIMESTAMPTZ NOT NULL,
+                published_at TIMESTAMPTZ
+            );
+            """
+        )
+
+
+async def create_post(idea_text: str, rubrika: str, post_text: str, image_prompt: str,
+                       image_bytes: bytes, created_by: int, delay_seconds: int) -> int:
+    pool = await get_pool()
+    publish_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO posts (idea_text, rubrika, post_text, image_prompt, image_bytes, created_by, publish_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id;
+            """,
+            idea_text, rubrika, post_text, image_prompt, image_bytes, created_by, publish_at,
+        )
+        return row["id"]
+
+
+async def update_post_content(post_id: int, rubrika: str, post_text: str, image_prompt: str,
+                               image_bytes: bytes, delay_seconds: int):
+    pool = await get_pool()
+    publish_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE posts SET rubrika=$2, post_text=$3, image_prompt=$4, image_bytes=$5, publish_at=$6
+            WHERE id=$1;
+            """,
+            post_id, rubrika, post_text, image_prompt, image_bytes, publish_at,
+        )
+
+
+async def set_admin_message_ids(post_id: int, message_ids: dict):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE posts SET admin_message_ids=$2::jsonb WHERE id=$1;",
+            post_id, json.dumps(message_ids),
+        )
+
+
+async def get_post(post_id: int):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetchrow("SELECT * FROM posts WHERE id=$1;", post_id)
+
+
+async def set_status(post_id: int, status: str):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE posts SET status=$2 WHERE id=$1;", post_id, status)
+
+
+async def mark_published(post_id: int):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE posts SET status='published', published_at=now() WHERE id=$1;", post_id
+        )
+
+
+async def get_due_posts():
+    """1 soat (yoki belgilangan vaqt) o'tgan, hali 'pending' holatidagi postlar."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetch(
+            "SELECT * FROM posts WHERE status='pending' AND publish_at <= now();"
+        )
