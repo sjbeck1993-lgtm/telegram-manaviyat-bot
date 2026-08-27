@@ -16,9 +16,11 @@ _client: genai.Client | None = None
 # "gemini-flash-latest" - Google'ning doimo eng so'nggi barqaror Flash modeliga ishora
 # qiluvchi barqaror taxallus (alias) - model raqamlari o'zgarsa ham kod buzilmaydi.
 TEXT_MODEL = "gemini-flash-latest"
-# "gemini-3.1-flash-image" ("Nano Banana 2") bepul tarifda limit:0 - hali faqat pullik.
-# "gemini-2.5-flash-image" ("Nano Banana" 1-versiya) bepul tarifda ishlaydi (~500 rasm/kun).
-IMAGE_MODEL = "gemini-2.5-flash-image"
+# MUHIM: 2026-yilda Gemini API orqali (mobil ilova emas, aynan API) HECH QANDAY rasm
+# modeli endi bepul tarifda ishlamaydi - barchasi (2.5-flash-image, 3.1-flash-image,
+# 3-pro-image) faqat billing (to'lov usuli) yoqilgan loyihalarda ishlaydi.
+# Billing yoqilgach, eng yaxshi sifat uchun eng yangi "Nano Banana 2" modelini ishlatamiz.
+IMAGE_MODEL = "gemini-3.1-flash-image"
 
 
 def _check_interaction(interaction) -> None:
