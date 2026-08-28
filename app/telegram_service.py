@@ -11,10 +11,13 @@ def _client() -> httpx.AsyncClient:
 
 def cancel_regen_keyboard(post_id: int) -> dict:
     return {
-        "inline_keyboard": [[
-            {"text": "❌ Bekor qilish", "callback_data": f"cancel:{post_id}"},
-            {"text": "\U0001f504 Qayta yaratish", "callback_data": f"regen:{post_id}"},
-        ]]
+        "inline_keyboard": [
+            [{"text": "✅ Tasdiqlash va joylash", "callback_data": f"confirm:{post_id}"}],
+            [
+                {"text": "❌ Bekor qilish", "callback_data": f"cancel:{post_id}"},
+                {"text": "\U0001f504 Qayta yaratish", "callback_data": f"regen:{post_id}"},
+            ],
+        ]
     }
 
 

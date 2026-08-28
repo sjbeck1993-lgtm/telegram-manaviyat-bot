@@ -47,10 +47,20 @@ USLUB_QOIDALARI = """
 - HIKOYAVIY DETAL: quruq fakt sanab o'tishning o'rniga, imkon qadar kamida bitta jonli,
   tasavvur qildiradigan detal qo'sh (masalan "Tasavvur qiling: XI asrda savdo karvonlari
   aynan shu yerda to'xtab, dam olgan..." kabi). Bu o'quvchida hissiy bog'lanish yaratadi.
-- MUHIM SO'ZLARNI QALIN QIL: post matnida 2-4 ta eng muhim so'z yoki ibora (joy nomi, sana,
-  atama) Telegram HTML formatida <b>...</b> teglari bilan qalin qilib belgilansin - bu
-  o'quvchi matnni tez skanerlashiga yordam beradi. Haddan tashqari ko'p joyni qalin qilib
-  yubormaslik kerak (maqsad - urg'u, hammasini emas).
+- MUHIM SO'ZLARNI QALIN QIL: post matnida eng muhim so'z, ibora, sana yoki raqamlar
+  Telegram HTML formatida <b>...</b> teglari bilan qalin qilib belgilansin - kamida 3-5 ta
+  joyda (avvalgidan jasoratliroq foydalan, faqat 1-2 ta so'z bilan chegaralanma). Bu
+  o'quvchi matnni tez skanerlashiga yordam beradi va postni vizual boy ko'rsatadi.
+- IQTIBOS/AJRATIB KO'RSATISH: post ichida ENG E'TIBORLI fakt, raqam yoki ta'sirli jumlani
+  Telegram HTML formatidagi <blockquote>...</blockquote> teg ichiga olib, alohida ajratib
+  ko'rsat (odatda 1 marta, postning o'rtasida yoki muhim faktdan keyin). Bu Telegram'da
+  chiroyli, chizilgan "iqtibos bloki" ko'rinishida chiqadi va postni vizual jihatdan
+  ancha professional va boy ko'rsatadi - shuning uchun har bir postda albatta ishlatilsin.
+- EMOJILAR MATN ICHIDA HAM: emoji faqat sarlavha yoki oxirida emas, balki matn ichida ham
+  har bir asosiy fikr/paragraf oldida yoki ichida mavzuga mos holda ishlatilsin (masalan
+  tarix uchun 🏛️📜⚔️🗺️, tabiat/joy uchun 🌿🏞️, bilim/fakt uchun 💡📚🔍, hunarmandchilik/mato
+  uchun 🧵🎨, odamlar/voqea uchun 👳🏛️ kabi - mavzuga mosini tanla, tasodifiy qo'ymang).
+  Bitta postda 4-6 ta emoji yetarli - haddan tashqari ko'paytirib yubormaslik kerak.
 - HASHTAGLAR: post matni oxirida (izoh so'ragan savoldan keyin, alohida qatorda) mavzuga oid
   2-3 ta o'zbekcha/lotincha hashtag qo'sh (masalan #Yangiqorgon #tarix #Namangan kabi -
   aynan shu so'zlarni emas, postning haqiqiy mavzusiga mos so'zlarni tanla). Hashtaglardan

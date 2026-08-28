@@ -45,7 +45,18 @@ def _safe_caption(text: str) -> str:
     yozish haqida ko'rsatma berilgan)."""
     if len(text) <= TELEGRAM_CAPTION_LIMIT:
         return text
-    return text[: TELEGRAM_CAPTION_LIMIT - 1].rstrip() + "…"
+    trimmed = text[: TELEGRAM_CAPTION_LIMIT - 1].rstrip() + "…"
+    # AI endi <b> va <blockquote> kabi HTML teglaridan ko'proq foydalanadi
+    # (postni vizual boyitish uchun). Agar qisqartirish aynan shu teglardan
+    # birining o'rtasiga to'g'ri kelib qolsa, Telegram "can't parse entities"
+    # xatosi bilan butun postni rad etadi - shuning uchun ochiq qolgan
+    # teglarni avtomatik yopib qo'yamiz.
+    for tag in ("blockquote", "b"):
+        opens = trimmed.count(f"<{tag}>")
+        closes = trimmed.count(f"</{tag}>")
+        if opens > closes:
+            trimmed += f"</{tag}>" * (opens - closes)
+    return trimmed
 
 
 def _friendly_error_message(e: Exception) -> str:
@@ -129,6 +140,31 @@ async def _regenerate_and_update(post_id: int):
         except Exception as e:
             logger.error("Regenerate xabarini yangilashda xatolik: %s", e)
     return data
+
+
+async def _publish_post(post, note_prefix: str) -> bool:
+    """Postni haqiqiy kanalga joylaydi (config.TELEGRAM_CHANNEL) va admin
+    xabaridagi izohni yangilaydi. Ham cron orqali avtomatik (1 soatdan keyin),
+    ham admin '✅ Tasdiqlash' tugmasini bosganda (darhol) shu funksiya
+    ishlatiladi - ikkalasida ham bir xil, tekshirilgan mantiq bo'lishi
+    uchun. True qaytarsa - muvaffaqiyatli joylandi."""
+    try:
+        await telegram_service.send_photo(
+            config.TELEGRAM_CHANNEL, post["image_bytes"], _safe_caption(post["post_text"])
+        )
+        await db.mark_published(post["id"])
+
+        note = _safe_caption(f"{note_prefix}\n\n{post['post_text']}")
+        message_ids = post["admin_message_ids"] or {}
+        for chat_id_str, message_id in message_ids.items():
+            try:
+                await telegram_service.edit_message_caption(int(chat_id_str), message_id, note, None)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        logger.exception("Postni joylashda xatolik: %s", post["id"])
+        return False
 
 
 async def _run_scheduled_post(entry: dict):
@@ -236,7 +272,21 @@ async def webhook(secret: str, request: Request):
             await telegram_service.answer_callback_query(cq["id"], "Bu post bo'yicha qaror allaqachon qabul qilingan")
             return {"ok": True}
 
-        if action == "cancel":
+        if action == "confirm":
+            await telegram_service.answer_callback_query(cq["id"], "Joylanmoqda...")
+
+            async def _run_confirm():
+                success = await _publish_post(post, "✅ <b>Siz tomoningizdan tasdiqlandi</b>")
+                if not success:
+                    error_text = _friendly_error_message(RuntimeError("Kanalga joylashda xatolik"))
+                    try:
+                        await telegram_service.send_message(sender_id, error_text)
+                    except Exception:
+                        pass
+
+            asyncio.create_task(_run_confirm())
+
+        elif action == "cancel":
             await db.set_status(post_id, "cancelled")
             caption = _safe_caption(f"❌ <b>Bekor qilindi</b>\n\n{post['post_text']}")
             message_ids = post["admin_message_ids"] or {}
@@ -284,22 +334,8 @@ async def cron_check(secret: str):
     due_posts = await db.get_due_posts()
     published = []
     for post in due_posts:
-        try:
-            await telegram_service.send_photo(
-                config.TELEGRAM_CHANNEL, post["image_bytes"], _safe_caption(post["post_text"])
-            )
-            await db.mark_published(post["id"])
+        if await _publish_post(post, "✅ <b>Avtomatik joylandi</b>"):
             published.append(post["id"])
-
-            note = _safe_caption(f"✅ <b>Avtomatik joylandi</b>\n\n{post['post_text']}")
-            message_ids = post["admin_message_ids"] or {}
-            for chat_id_str, message_id in message_ids.items():
-                try:
-                    await telegram_service.edit_message_caption(int(chat_id_str), message_id, note, None)
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.exception("Postni joylashda xatolik: %s", post["id"])
 
     # Kunlik reja bo'yicha avtomatik post yaratish vaqti kelgan-kelmaganini
     # tekshiramiz (qarang: scheduler.py). Har bir rubrika kuniga faqat bir
