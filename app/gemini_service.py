@@ -281,12 +281,39 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
     return data
 
 
+# Telegram caption chegarasi 1024. Bu yerda ancha ehtiyotkor (900) chegara
+# qo'yilgan - chunki admin preview xabarida post_text oldiga yana
+# "<b>Rubrika:</b> ...\n\n" prefiksi ham qo'shiladi (main.py'da), shuning
+# uchun bo'sh joy qoldirish kerak.
+MAX_TOTAL_CAPTION_LEN = 900
+
+
 def _append_channel_cta(post_text: str) -> str:
+    """Post matni oxiriga doimiy, ishonchli kanal havolasini qo'shadi.
+
+    MUHIM: agar AI (yangi qalin/iqtibos/hashtag talablari tufayli) ko'rsatilgan
+    700-800 belgidan uzunroq matn yozib qo'ysa-yu, buni shu yerda hisobga
+    olmasak, main.py'dagi _safe_caption umumiy matnni oxiridan qisqartirar edi -
+    natijada aynan ENG MUHIM qism, ya'ni kanal HAVOLASI, qirqilib tashlanib
+    qolardi (bu haqiqatda sodir bo'lgan xato). Shuning uchun bu yerda, CTA
+    qo'shishdan OLDIN, asosiy matnga kerak bo'lsa joy bo'shatiladi - shunda
+    havola HECH QACHON qirqilmaydi."""
     channel_username = (config.TELEGRAM_CHANNEL or "").lstrip("@")
     if not channel_username:
         return post_text
     link = f"https://t.me/{channel_username}"
     cta = f"\n\n📢 Har kuni shunday qiziqarli va foydali postlar - kanalimizga qo'shiling: {link}"
+
+    max_body_len = MAX_TOTAL_CAPTION_LEN - len(cta)
+    if len(post_text) > max_body_len:
+        post_text = post_text[:max_body_len].rstrip()
+        # HTML teglari (<b>, <blockquote>) yarim qirqilib qolmasligi uchun yopamiz
+        for tag in ("blockquote", "b"):
+            opens = post_text.count(f"<{tag}>")
+            closes = post_text.count(f"</{tag}>")
+            if opens > closes:
+                post_text += f"</{tag}>" * (opens - closes)
+
     return post_text.rstrip() + cta
 
 

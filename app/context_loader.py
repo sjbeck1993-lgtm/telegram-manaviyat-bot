@@ -70,8 +70,11 @@ USLUB_QOIDALARI = """
   bilan foydalan yoki mavzuni umumiyroq shaklda yorit.
 - Iqtibos rubrikasida: muallifni almashtirma, mazmunini o'zgartirma, manbasi noaniq bo'lsa
   "internetda mashhur" gaplarni haqiqiy deb taqdim etma.
-- Post matni (asosiy qism) taxminan 700-800 belgidan oshmasin - oxiriga kanal havolasi
-  avtomatik qo'shiladi va Telegram rasm izohi (caption) 1024 belgidan oshmasligi kerak.
+- UZUNLIK QATTIQ CHEGARA: post matni (sarlavha + asosiy matn + hashtaglar - HAMMASI
+  BIRGALIKDA) 750 BELGIDAN OSHMASIN. Bu qattiq talab - HTML teglari (<b>, <blockquote>)
+  ham shu hisobga kiradi. Oshirib yuborsang, kanal havolasi (post oxiriga avtomatik
+  qo'shiladigan) joy yetishmay qirqilib qolishi mumkin - shuning uchun qisqa va
+  ixcham yoz, "iloji boricha ko'proq fakt sig'diraman" deb uzun yozishga urinma.
 """
 
 
