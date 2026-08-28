@@ -5,7 +5,7 @@ import logging
 from fastapi import FastAPI, Request, HTTPException
 from starlette.concurrency import run_in_threadpool
 
-from . import config, db, telegram_service, gemini_service
+from . import config, db, telegram_service, gemini_service, scheduler
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("main")
@@ -129,6 +129,29 @@ async def _regenerate_and_update(post_id: int):
         except Exception as e:
             logger.error("Regenerate xabarini yangilashda xatolik: %s", e)
     return data
+
+
+async def _run_scheduled_post(entry: dict):
+    """Rejadagi vaqti kelgan rubrika uchun avtomatik g'oya tanlab, oddiy
+    (admin qo'lda yozgandagi bilan bir xil) pipeline orqali post tayyorlaydi -
+    ya'ni bu ham adminlarga Bekor qilish/Qayta yaratish tugmalari bilan
+    preview sifatida yuboriladi va 1 soatdan keyin avtomatik joylanadi."""
+    recent = await db.get_recent_idea_texts(entry["rubrika"], limit=5)
+    idea_text = scheduler.pick_idea(entry, recent)
+    created_by = config.ADMIN_IDS[0] if config.ADMIN_IDS else 0
+    logger.info("Rejadagi post ishga tushdi: rubrika=%s, g'oya=%s", entry["rubrika"], idea_text)
+    try:
+        await _generate_and_send_preview(idea_text, created_by)
+    except Exception as e:
+        logger.exception("Rejadagi post yaratishda xatolik (%s)", entry["rubrika"])
+        error_text = _friendly_error_message(e)
+        for admin_id in config.ADMIN_IDS:
+            try:
+                await telegram_service.send_message(
+                    admin_id, f"⚠️ Rejadagi '{entry['rubrika']}' posti yaratilmadi: {error_text}"
+                )
+            except Exception:
+                pass
 
 
 @app.post("/webhook/{secret}")
@@ -278,4 +301,16 @@ async def cron_check(secret: str):
         except Exception as e:
             logger.exception("Postni joylashda xatolik: %s", post["id"])
 
-    return {"checked": len(due_posts), "published": published}
+    # Kunlik reja bo'yicha avtomatik post yaratish vaqti kelgan-kelmaganini
+    # tekshiramiz (qarang: scheduler.py). Har bir rubrika kuniga faqat bir
+    # marta ishga tushishi uchun schedule_runs jadvali orqali "band qilinadi" -
+    # cron har 15 daqiqada qayta-qayta chaqirilsa ham, takroriy ishga
+    # tushib ketmaydi.
+    scheduled_triggered = []
+    for entry in scheduler.get_due_schedule_entries():
+        is_new = await db.try_mark_schedule_run(entry["rubrika"], scheduler.now_tashkent().date())
+        if is_new:
+            scheduled_triggered.append(entry["rubrika"])
+            asyncio.create_task(_run_scheduled_post(entry))
+
+    return {"checked": len(due_posts), "published": published, "scheduled_triggered": scheduled_triggered}

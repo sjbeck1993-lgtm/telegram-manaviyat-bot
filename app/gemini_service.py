@@ -286,7 +286,7 @@ def _append_channel_cta(post_text: str) -> str:
     if not channel_username:
         return post_text
     link = f"https://t.me/{channel_username}"
-    cta = f"\n\n📢 Yangiliklardan xabardor bo'lish uchun bizga qo'shiling: {link}"
+    cta = f"\n\n📢 Har kuni shunday qiziqarli va foydali postlar - kanalimizga qo'shiling: {link}"
     return post_text.rstrip() + cta
 
 

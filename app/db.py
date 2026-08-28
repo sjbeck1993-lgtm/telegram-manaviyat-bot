@@ -66,6 +66,16 @@ async def _init_schema(pool: asyncpg.Pool):
             );
             """
         )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schedule_runs (
+                rubrika TEXT NOT NULL,
+                run_date DATE NOT NULL,
+                ran_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (rubrika, run_date)
+            );
+            """
+        )
 
 
 async def try_mark_update_processed(update_id: int) -> bool:
@@ -146,6 +156,34 @@ async def mark_published(post_id: int):
         await conn.execute(
             "UPDATE posts SET status='published', published_at=now() WHERE id=$1;", post_id
         )
+
+
+async def try_mark_schedule_run(rubrika: str, run_date) -> bool:
+    """Rejadagi (avtomatik) post shu rubrika uchun shu kunda allaqachon ishga
+    tushirilganmi, tekshiradi. True - birinchi marta (davom etish kerak),
+    False - bugun bu rubrika uchun allaqachon ishga tushirilgan (cron har
+    15 daqiqada bir necha marta tekshiruv qilgani uchun, aynan bitta oyna
+    ichida bir necha marta ishga tushib ketmasligi uchun muhim)."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            "INSERT INTO schedule_runs (rubrika, run_date) VALUES ($1, $2) ON CONFLICT DO NOTHING;",
+            rubrika, run_date,
+        )
+        return result.endswith(" 1")
+
+
+async def get_recent_idea_texts(rubrika: str, limit: int = 5) -> list:
+    """Shu rubrika uchun oxirgi marta ishlatilgan g'oyalar matnini qaytaradi -
+    avtomatik post yaratishda bir xil mavzu ketma-ket takrorlanib qolmasligi
+    uchun ishlatiladi."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT idea_text FROM posts WHERE rubrika=$1 ORDER BY created_at DESC LIMIT $2;",
+            rubrika, limit,
+        )
+        return [r["idea_text"] for r in rows]
 
 
 async def get_due_posts():
