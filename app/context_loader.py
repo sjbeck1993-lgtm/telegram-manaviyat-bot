@@ -8,9 +8,17 @@ Ishlash tartibi:
   oddiy kalit so'z mosligi orqali eng tegishli 2-3 ta fayl tanlab olinadi (token tejash uchun).
 """
 import os
+import random
+import re
 from pathlib import Path
 
 CONTEXT_DIR = Path(__file__).resolve().parent.parent / "context"
+# MUHIM: "Yangiqo'rg'on tarixidan" kabi joyga oid rubrikalar uchun AI o'zi rasm
+# "o'ylab chiqarsa" haqiqatga mos kelmaydi (AI Yangiqo'rg'onning haqiqiy ko'rinishini
+# bilmaydi). Shuning uchun context/images/ papkasiga qo'lda joylangan HAQIQIY
+# rasmlardan foydalanamiz. Fayl nomi tavsif vazifasini bajaradi - masalan
+# "eski_bozor_XIX_asr.jpg" nomi "bozor" so'zi bilan bog'liq g'oyalarga moslashtiriladi.
+IMAGES_DIR = CONTEXT_DIR / "images"
 
 RUBRIKALAR_JADVALI = """
 | Vaqt  | Rubrika                 | Mazmun                              | Davriylik                  |
@@ -33,7 +41,30 @@ USLUB_QOIDALARI = """
   bilan foydalan yoki mavzuni umumiyroq shaklda yorit.
 - Iqtibos rubrikasida: muallifni almashtirma, mazmunini o'zgartirma, manbasi noaniq bo'lsa
   "internetda mashhur" gaplarni haqiqiy deb taqdim etma.
+- Post matni (asosiy qism) taxminan 700-800 belgidan oshmasin - oxiriga kanal havolasi
+  avtomatik qo'shiladi va Telegram rasm izohi (caption) 1024 belgidan oshmasligi kerak.
 """
+
+
+_CYRILLIC_TO_LATIN = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo", "ж": "j",
+    "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+    "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "x", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "", "ы": "i", "ь": "", "э": "e", "ю": "yu",
+    "я": "ya", "ў": "o'", "қ": "q", "ғ": "g'", "ҳ": "h",
+}
+
+
+def _cyrillic_to_latin_approx(text: str) -> str:
+    """MUHIM: context/ papkasidagi ko'p fayllar (jumladan "Yangiqo'rg'onnoma"
+    qo'llanmasi) o'zbek KIRILL yozuvida, foydalanuvchi g'oyalarni esa LOTIN
+    yozuvida yozadi. Oddiy `text.count(so'z)` solishtirishi ikkala yozuv
+    o'rtasida hech qachon mos kelmaydi va Kirill fayllar hech qachon
+    tanlanmay qoladi. Bu funksiya SO'Z MOSLIGINI TEKSHIRISH uchun (asl matn
+    o'rniga emas) Kirill matnni taxminiy Lotin ko'rinishiga o'giradi - aniqlik
+    darajasi nashr uchun emas, faqat qidiruv uchun yetarli."""
+    text = text.lower()
+    return "".join(_CYRILLIC_TO_LATIN.get(ch, ch) for ch in text)
 
 
 def load_context_files() -> dict[str, str]:
@@ -42,6 +73,8 @@ def load_context_files() -> dict[str, str]:
     if not CONTEXT_DIR.exists():
         return files
     for path in CONTEXT_DIR.glob("**/*"):
+        if IMAGES_DIR in path.parents:
+            continue  # context/images/manifest.txt - bu matn konteksti emas, rasm tavsifi
         if path.suffix.lower() in (".md", ".txt") and path.is_file():
             try:
                 files[path.name] = path.read_text(encoding="utf-8", errors="ignore")
@@ -50,8 +83,44 @@ def load_context_files() -> dict[str, str]:
     return files
 
 
+def _best_excerpt(text: str, idea_words: set[str], max_chars: int,
+                   window: int = 2000, step: int = 1000) -> str:
+    """Katta fayllar (masalan 200+ sahifalik "Yangiqo'rg'onnoma" qo'llanmasi) uchun
+    faylning FAQAT BOSHIDAN emas, balki g'oyaga eng mos keladigan qismidan olib
+    beradi. Fayl bo'ylab "oyna"ni siljitib, eng ko'p kalit so'z uchraydigan joyni
+    topadi va o'sha joy atrofidan max_chars hajmida qirqib qaytaradi."""
+    if len(text) <= max_chars or not idea_words:
+        return text[:max_chars]
+
+    # Qidiruv uchun Kirill->Lotin taxminiy o'girish qilinadi, lekin pastda
+    # ASL matn (o'zgartirilmagan) qaytariladi - shuning uchun harflar soni
+    # biroz farq qilishi mumkin bo'lsa ham, bu faqat "qaysi hudud mos" degan
+    # taxminiy tanlov uchun, aniq pozitsiya emas.
+    text_lower = _cyrillic_to_latin_approx(text)
+    best_score = -1
+    best_start = 0
+    for start in range(0, max(1, len(text) - window), step):
+        chunk = text_lower[start:start + window]
+        score = sum(chunk.count(w) for w in idea_words)
+        if score > best_score:
+            best_score = score
+            best_start = start
+
+    if best_score <= 0:
+        return text[:max_chars]
+
+    half = max_chars // 2
+    start = max(0, best_start - half // 2)
+    end = min(len(text), start + max_chars)
+    start = max(0, end - max_chars)
+    return text[start:end]
+
+
 def pick_relevant_context(idea_text: str, max_files: int = 3, max_chars_per_file: int = 6000) -> str:
-    """G'oya matniga eng mos fayllarni oddiy kalit so'z mosligi bilan tanlab, birlashtirib qaytaradi."""
+    """G'oya matniga eng mos fayllarni oddiy kalit so'z mosligi bilan tanlab, birlashtirib qaytaradi.
+    Fayl hajmi bo'yicha normallashtirilgan ball ishlatiladi - aks holda juda katta
+    fayl (masalan "Yangiqo'rg'onnoma") faqat kattaligi tufayli har doim ustunlik
+    qilib, kichikroq, aniqrog'i mos fayllarni chetlab o'tishi mumkin edi."""
     files = load_context_files()
     if not files:
         return "(Context papkasida hozircha fayl topilmadi - umumiy bilim asosida davom et.)"
@@ -60,14 +129,91 @@ def pick_relevant_context(idea_text: str, max_files: int = 3, max_chars_per_file
 
     scored = []
     for name, text in files.items():
-        text_lower = text.lower()
-        score = sum(text_lower.count(w) for w in idea_words)
-        scored.append((score, name, text))
+        text_lower = _cyrillic_to_latin_approx(text)
+        raw_score = sum(text_lower.count(w) for w in idea_words)
+        normalized_score = raw_score / max(len(text), 1) * 1000
+        scored.append((normalized_score, name, text))
 
     scored.sort(key=lambda x: x[0], reverse=True)
     top = scored[:max_files]
 
     chunks = []
     for score, name, text in top:
-        chunks.append(f"### Manba: {name}\n{text[:max_chars_per_file]}")
+        excerpt = _best_excerpt(text, idea_words, max_chars_per_file)
+        chunks.append(f"### Manba: {name}\n{excerpt}")
     return "\n\n".join(chunks)
+
+
+def list_context_images() -> list[Path]:
+    """context/images/ papkasidagi barcha rasm fayllarini qaytaradi."""
+    if not IMAGES_DIR.exists():
+        return []
+    return [
+        p for p in IMAGES_DIR.glob("*")
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+    ]
+
+
+IMAGES_MANIFEST_PATH = IMAGES_DIR / "manifest.txt"
+
+
+def _load_images_manifest() -> dict[str, str]:
+    """context/images/manifest.txt faylini o'qiydi (ixtiyoriy).
+
+    Format: har bir qatorda TAB bilan ajratilgan
+        fayl_nomi.jpg<TAB>...<TAB>tavsif/kalit so'zlar matni
+    (masalan "Yangiqo'rg'onnoma" qo'llanmasidan chiqarilgan rasmlar uchun shu
+    rasm joylashgan sahifadagi matn). Fayl mavjud bo'lmasa, bo'sh lug'at
+    qaytadi va faqat fayl nomi bo'yicha moslashtirishga qaytiladi."""
+    if not IMAGES_MANIFEST_PATH.exists():
+        return {}
+    manifest: dict[str, str] = {}
+    try:
+        for line in IMAGES_MANIFEST_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split("\t")
+            if not parts:
+                continue
+            fname = parts[0].strip()
+            if fname:
+                manifest[fname] = " ".join(p.strip() for p in parts[1:])
+    except Exception:
+        return {}
+    return manifest
+
+
+def pick_relevant_image(idea_text: str) -> bytes | None:
+    """context/images/ papkasidagi HAQIQIY rasmlar orasidan g'oyaga eng mos
+    keladiganini tanlaydi. Avval manifest.txt'dagi tavsif (masalan rasm
+    olingan sahifadagi matn) bilan solishtiradi - bu ancha aniqroq moslik
+    beradi; manifest bo'lmasa yoki mos topilmasa, fayl nomidagi so'zlarga
+    qarab urinib ko'radi. Hech narsa topilmasa, papkadan tasodifiy bittasini
+    qaytaradi (baribir umumiy AI rasmidan ko'ra haqiqiyroq bo'ladi). Papkada
+    umuman rasm bo'lmasa, None qaytaradi - bu holda chaqiruvchi tomon AI
+    orqali rasm generatsiya qilishga qaytadi."""
+    images = list_context_images()
+    if not images:
+        return None
+
+    idea_words = {w.lower() for w in idea_text.split() if len(w) > 3}
+    manifest = _load_images_manifest()
+    chosen = None
+
+    if idea_words:
+        scored = []
+        for path in images:
+            description = manifest.get(path.name, "")
+            desc_words = set(re.split(r"[^\w']+", _cyrillic_to_latin_approx(description)))
+            name_words = set(re.split(r"[_\-.\s]+", path.stem.lower()))
+            score = len(idea_words & desc_words) * 2 + len(idea_words & name_words)
+            scored.append((score, path))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if scored[0][0] > 0:
+            chosen = scored[0][1]
+
+    if chosen is None:
+        chosen = random.choice(images)
+
+    try:
+        return chosen.read_bytes()
+    except Exception:
+        return None
