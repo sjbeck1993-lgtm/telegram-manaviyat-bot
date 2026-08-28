@@ -1,4 +1,5 @@
 import base64
+import concurrent.futures
 import json
 import logging
 import time
@@ -38,28 +39,43 @@ def get_client() -> genai.Client:
 
 # MUHIM: Google'ning "Interactions API"si (ayniqsa yangi 3.x modellar bilan) hozircha
 # beqaror - ba'zan vaqtinchalik 401/500/503 xato qaytaradi, keyingi urinishda esa
-# xuddi shu so'rov muvaffaqiyatli o'tadi (bu Google'ning o'zida ham qayd etilgan
-# ma'lum muammo). Shuning uchun har bir chaqiruvni bir necha marta avtomatik qayta
-# urinamiz - foydalanuvchiga vaqtinchalik xatoni ko'rsatmasdan.
+# xuddi shu so'rov muvaffaqiyatli o'tadi. Battari, ba'zida so'rov xato ham QAYTARMAYDI -
+# oddiygina osilib qoladi (Google tomonida bir necha DAQIQAgacha). Google SDK'ning o'z
+# "timeout" sozlamasi ishlamasligi tan olingan nosozlik (googleapis/python-genai#911),
+# shuning uchun o'zimiz alohida thread orqali qattiq vaqt chegarasi qo'yamiz - agar
+# javob CALL_TIMEOUT_SECONDS ichida kelmasa, kutib o'tirmasdan darhol qayta uramiz.
 MAX_RETRIES = 3
-RETRY_DELAY_SECONDS = 6
+RETRY_DELAY_SECONDS = 3
+CALL_TIMEOUT_SECONDS = 30
+
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 
 
-def _create_interaction_with_retry(model: str, **kwargs):
+def _create_interaction_with_retry(
+    model: str, max_retries: int = MAX_RETRIES, timeout_seconds: int = CALL_TIMEOUT_SECONDS, **kwargs
+):
     client = get_client()
     last_exc: Exception | None = None
-    for attempt in range(1, MAX_RETRIES + 1):
+    for attempt in range(1, max_retries + 1):
+        future = _executor.submit(client.interactions.create, model=model, **kwargs)
         try:
-            interaction = client.interactions.create(model=model, **kwargs)
+            interaction = future.result(timeout=timeout_seconds)
             _check_interaction(interaction)
             return interaction
         except Exception as e:
             last_exc = e
-            logger.warning(
-                "Gemini (%s) %d/%d-urinishda muvaffaqiyatsiz: %s",
-                model, attempt, MAX_RETRIES, e,
-            )
-            if attempt < MAX_RETRIES:
+            if isinstance(e, concurrent.futures.TimeoutError):
+                logger.warning(
+                    "Gemini (%s) %d/%d-urinish %d soniyada javob bermadi (osilib qoldi) - "
+                    "kutmasdan qayta uramiz",
+                    model, attempt, max_retries, timeout_seconds,
+                )
+            else:
+                logger.warning(
+                    "Gemini (%s) %d/%d-urinishda muvaffaqiyatsiz: %s",
+                    model, attempt, max_retries, e,
+                )
+            if attempt < max_retries:
                 time.sleep(RETRY_DELAY_SECONDS)
     raise last_exc
 
@@ -122,6 +138,8 @@ def _search_extra_facts(idea_text: str) -> str:
     try:
         interaction = _create_interaction_with_retry(
             TEXT_MODEL,
+            max_retries=1,
+            timeout_seconds=20,
             input=(
                 "Quyidagi post g'oyasi bilan bog'liq, ishonchli manbalardagi 2-4 ta aniq, "
                 "dolzarb fakt, sana yoki iqtibos toping (muallif/sana kabi tafsilotlar bilan). "
@@ -177,6 +195,8 @@ aniq nima tuzatish kerakligini yoz."""
     try:
         interaction = _create_interaction_with_retry(
             TEXT_MODEL,
+            max_retries=2,
+            timeout_seconds=25,
             input=prompt,
             response_format={
                 "type": "text",
@@ -235,7 +255,7 @@ def generate_image(image_prompt: str) -> bytes:
         f"{image_prompt}. Professional, premium look, no text or letters anywhere in the image, "
         f"clean composition, suitable as a Telegram channel post cover image."
     )
-    interaction = _create_interaction_with_retry(IMAGE_MODEL, input=full_prompt)
+    interaction = _create_interaction_with_retry(IMAGE_MODEL, timeout_seconds=45, input=full_prompt)
     if getattr(interaction, "output_image", None) is not None:
         return base64.b64decode(interaction.output_image.data)
     raise RuntimeError("Gemini rasm qaytarmadi")
