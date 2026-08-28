@@ -60,7 +60,7 @@ def _friendly_error_message(e: Exception) -> str:
 async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate_note: str = ""):
     data = await run_in_threadpool(gemini_service.generate_post, idea_text, regenerate_note)
     image_bytes = await run_in_threadpool(
-        gemini_service.get_post_image, data["rubrika"], idea_text, data["image_prompt"]
+             gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
     )
 
     post_id = await db.create_post(
