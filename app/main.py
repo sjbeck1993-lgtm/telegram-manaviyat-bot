@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import logging
 
 from fastapi import FastAPI, Request, HTTPException
@@ -31,6 +32,24 @@ async def on_startup():
 
 def _is_admin(user_id: int) -> bool:
     return user_id in config.ADMIN_IDS
+
+
+def _friendly_error_message(e: Exception) -> str:
+    """Google'ning Gemini API'si hozir vaqti-vaqti bilan juda sekinlashib,
+    hech qanday javob bermay qoladi (bu Google tomonidagi ma'lum muammo,
+    bizning tomonimizdan emas). Bunday holatda foydalanuvchiga tushunarli,
+    tinchlantiruvchi xabar ko'rsatamiz - xom Python xatosi o'rniga."""
+    if isinstance(e, concurrent.futures.TimeoutError) or "Timeout" in type(e).__name__:
+        return (
+            "⚠️ Google'ning AI xizmati hozir sekinlashib qolgan (bir necha marta "
+            "qayta urinib ko'rdik, baribir javob kelmadi). Bu vaqtinchalik, "
+            "Google tomonidagi muammo. Iltimos, bir necha daqiqadan so'ng "
+            "g'oyangizni qayta yuboring."
+        )
+    return (
+        f"⚠️ Xatolik yuz berdi: {e or type(e).__name__}. "
+        f"Iltimos, birozdan so'ng qayta urinib ko'ring."
+    )
 
 
 async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate_note: str = ""):
@@ -144,7 +163,7 @@ async def webhook(secret: str, request: Request):
             except Exception as e:
                 logger.exception("Post yaratishda xatolik")
                 try:
-                    await telegram_service.send_message(sender_id, f"Xatolik yuz berdi: {e}")
+                    await telegram_service.send_message(sender_id, _friendly_error_message(e))
                 except Exception:
                     pass
 
@@ -193,8 +212,21 @@ async def webhook(secret: str, request: Request):
             async def _run_regen():
                 try:
                     await _regenerate_and_update(post_id)
-                except Exception:
+                except Exception as e:
                     logger.exception("Regenerate xatolik")
+                    message_ids = (post["admin_message_ids"] or {}) if post else {}
+                    error_text = _friendly_error_message(e)
+                    if message_ids:
+                        for chat_id_str in message_ids:
+                            try:
+                                await telegram_service.send_message(int(chat_id_str), error_text)
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            await telegram_service.send_message(sender_id, error_text)
+                        except Exception:
+                            pass
 
             asyncio.create_task(_run_regen())
 
