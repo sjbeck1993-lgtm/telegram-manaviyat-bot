@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from fastapi import FastAPI, Request, HTTPException
@@ -100,6 +101,17 @@ async def webhook(secret: str, request: Request):
 
     update = await request.json()
 
+    # Telegram ba'zan bir xil update'ni qayta-qayta yuboradi (masalan, bot javob
+    # berishi 60 soniyadan sekinroq bo'lsa - Render "uyg'onishi" + rasm generatsiyasi
+    # shuncha vaqt olishi mumkin). Shuning uchun har bir update_id faqat bir marta
+    # qayta ishlanadi - aks holda bitta g'oyadan bir nechta post yaratilaveradi.
+    update_id = update.get("update_id")
+    if update_id is not None:
+        is_new = await db.try_mark_update_processed(update_id)
+        if not is_new:
+            logger.info("Takroriy update e'tiborsiz qoldirildi: %s", update_id)
+            return {"ok": True}
+
     if "message" in update:
         msg = update["message"]
         sender_id = msg.get("from", {}).get("id")
@@ -122,11 +134,21 @@ async def webhook(secret: str, request: Request):
             return {"ok": True}
 
         await telegram_service.send_message(sender_id, "⏳ G'oyangiz qabul qilindi, post tayyorlanmoqda...")
-        try:
-            await _generate_and_send_preview(text, sender_id)
-        except Exception as e:
-            logger.exception("Post yaratishda xatolik")
-            await telegram_service.send_message(sender_id, f"Xatolik yuz berdi: {e}")
+
+        # MUHIM: og'ir ishni (Gemini matn + rasm generatsiyasi) fon vazifasi sifatida
+        # ishga tushiramiz va Telegram'ga DARHOL javob qaytaramiz. Aks holda Telegram
+        # javobni kutmasdan turib xuddi shu update'ni qayta yuborishi mumkin.
+        async def _run_generate():
+            try:
+                await _generate_and_send_preview(text, sender_id)
+            except Exception as e:
+                logger.exception("Post yaratishda xatolik")
+                try:
+                    await telegram_service.send_message(sender_id, f"Xatolik yuz berdi: {e}")
+                except Exception:
+                    pass
+
+        asyncio.create_task(_run_generate())
         return {"ok": True}
 
     if "callback_query" in update:
@@ -167,10 +189,14 @@ async def webhook(secret: str, request: Request):
 
         elif action == "regen":
             await telegram_service.answer_callback_query(cq["id"], "Qayta yaratilmoqda...")
-            try:
-                await _regenerate_and_update(post_id)
-            except Exception as e:
-                logger.exception("Regenerate xatolik")
+
+            async def _run_regen():
+                try:
+                    await _regenerate_and_update(post_id)
+                except Exception:
+                    logger.exception("Regenerate xatolik")
+
+            asyncio.create_task(_run_regen())
 
         return {"ok": True}
 
