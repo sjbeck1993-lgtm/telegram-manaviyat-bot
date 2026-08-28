@@ -35,6 +35,31 @@ async def _init_schema(pool: asyncpg.Pool):
             );
             """
         )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS processed_updates (
+                update_id BIGINT PRIMARY KEY,
+                processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+            """
+        )
+
+
+async def try_mark_update_processed(update_id: int) -> bool:
+    """Telegram webhook update'ni "ko'rilgan" deb belgilaydi.
+
+    True - bu update birinchi marta keldi, davom etish kerak.
+    False - bu update avval ham kelgan (Telegram qayta-qayta yuborgan,
+    masalan bot sekin javob berganda) - butunlay e'tiborsiz qoldirish kerak,
+    aks holda bitta g'oyadan bir nechta post yaratilaveradi.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            "INSERT INTO processed_updates (update_id) VALUES ($1) ON CONFLICT DO NOTHING;",
+            update_id,
+        )
+        return result.endswith(" 1")
 
 
 async def create_post(idea_text: str, rubrika: str, post_text: str, image_prompt: str,
