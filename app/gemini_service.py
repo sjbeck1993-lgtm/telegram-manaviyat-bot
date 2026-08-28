@@ -23,8 +23,8 @@ _client: genai.Client | None = None
 # (deprecatsiya rejasi yo'q) - shuning uchun ishonchlilik uchun ana shu, "legacy"
 # lekin ancha barqaror usulga qaytamiz. Bir xil hisob, bir xil billing - faqat
 # chaqiruv usuli o'zgaradi.
-TEXT_MODEL = "gemini-2.5-flash"
-IMAGE_MODEL = "gemini-2.5-flash-image"  # asl "Nano Banana"
+TEXT_MODEL = "gemini-3.6-flash"
+IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2"
 
 
 def get_client() -> genai.Client:
