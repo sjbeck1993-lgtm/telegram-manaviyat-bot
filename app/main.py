@@ -97,7 +97,7 @@ async def _regenerate_and_update(post_id: int):
     )
     data = await run_in_threadpool(gemini_service.generate_post, post["idea_text"], regenerate_note)
     image_bytes = await run_in_threadpool(
-        gemini_service.get_post_image, data["rubrika"], post["idea_text"], data["image_prompt"]
+               gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
     )
 
     await db.update_post_content(
