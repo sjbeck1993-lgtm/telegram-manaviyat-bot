@@ -1,261 +1,274 @@
-import asyncio
+import base64
 import concurrent.futures
+import json
 import logging
+import time
 
-from fastapi import FastAPI, Request, HTTPException
-from starlette.concurrency import run_in_threadpool
+from google import genai
+from google.genai import types
 
-from . import config, db, telegram_service, gemini_service
+from . import config
+from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_context
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("main")
+logger = logging.getLogger("gemini_service")
 
-app = FastAPI()
+_client: genai.Client | None = None
+
+# MUHIM: Google 2026-yil iyunida yangi "Interactions API"ni chiqargan edi, lekin bu API
+# hozircha juda beqaror - so'rovlar necha daqiqalab osilib qolishi, tasodifiy 401/500
+# xatolar berishi Google'ning o'z rivojlantiruvchilar forumida ham tan olingan, hech
+# qanday tuzatish muddati e'lon qilinmagan muammo.
+# Eski, ancha uzoq vaqtdan beri ishlatilayotgan va mustahkamlangan "Models API"
+# (generate_content) esa Google tomonidan hali ham TO'LIQ qo'llab-quvvatlanadi
+# (deprecatsiya rejasi yo'q) - shuning uchun ishonchlilik uchun ana shu, "legacy"
+# lekin ancha barqaror usulga qaytamiz. Bir xil hisob, bir xil billing - faqat
+# chaqiruv usuli o'zgaradi.
+TEXT_MODEL = "gemini-2.5-flash"
+IMAGE_MODEL = "gemini-2.5-flash-image"  # asl "Nano Banana"
 
 
-@app.get("/")
-async def health():
-    return {"status": "ok"}
+def get_client() -> genai.Client:
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=config.GEMINI_API_KEY)
+    return _client
 
 
-@app.on_event("startup")
-async def on_startup():
-    await db.get_pool()  # jadval mavjudligini tekshiradi/yaratadi
-    if config.RENDER_EXTERNAL_URL:
-        webhook_url = f"{config.RENDER_EXTERNAL_URL}/webhook/{config.WEBHOOK_SECRET}"
+# Google SDK'ning o'z "timeout" sozlamasi ishlamasligi tan olingan nosozlik
+# (googleapis/python-genai#911), shuning uchun o'zimiz alohida thread orqali
+# qattiq vaqt chegarasi qo'yamiz - agar javob CALL_TIMEOUT_SECONDS ichida kelmasa,
+# kutib o'tirmasdan darhol qayta uramiz.
+MAX_RETRIES = 3
+RETRY_DELAY_SECONDS = 3
+CALL_TIMEOUT_SECONDS = 30
+
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+
+def _generate_with_retry(
+    model: str,
+    contents: str,
+    config_obj: "types.GenerateContentConfig | None" = None,
+    max_retries: int = MAX_RETRIES,
+    timeout_seconds: int = CALL_TIMEOUT_SECONDS,
+):
+    client = get_client()
+    last_exc: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        kwargs = {"model": model, "contents": contents}
+        if config_obj is not None:
+            kwargs["config"] = config_obj
+        future = _executor.submit(client.models.generate_content, **kwargs)
         try:
-            result = await telegram_service.set_webhook(webhook_url)
-            logger.info("Webhook o'rnatildi: %s", result)
+            return future.result(timeout=timeout_seconds)
         except Exception as e:
-            logger.error("Webhook o'rnatishda xatolik: %s", e)
+            last_exc = e
+            if isinstance(e, concurrent.futures.TimeoutError):
+                logger.warning(
+                    "Gemini (%s) %d/%d-urinish %d soniyada javob bermadi (osilib qoldi) - "
+                    "kutmasdan qayta uramiz",
+                    model, attempt, max_retries, timeout_seconds,
+                )
+            else:
+                logger.warning(
+                    "Gemini (%s) %d/%d-urinishda muvaffaqiyatsiz: %s",
+                    model, attempt, max_retries, e,
+                )
+            if attempt < max_retries:
+                time.sleep(RETRY_DELAY_SECONDS)
+    raise last_exc
 
 
-def _is_admin(user_id: int) -> bool:
-    return user_id in config.ADMIN_IDS
+POST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "rubrika": {
+            "type": "string",
+            "enum": ["Tong", "Iqtibos", "Yangiqo'rg'on tarixidan", "Bilasizmi", "Viktorina", "Tun"],
+        },
+        "post_text": {"type": "string"},
+        "image_prompt": {
+            "type": "string",
+            "description": "Ingliz tilida, rasm generatsiya modeli uchun qisqa vizual tavsif. Rasmda hech qanday matn/harf bo'lmasin.",
+        },
+    },
+    "required": ["rubrika", "post_text", "image_prompt"],
+}
 
 
-def _friendly_error_message(e: Exception) -> str:
-    """Google'ning Gemini API'si hozir vaqti-vaqti bilan juda sekinlashib,
-    hech qanday javob bermay qoladi (bu Google tomonidagi ma'lum muammo,
-    bizning tomonimizdan emas). Bunday holatda foydalanuvchiga tushunarli,
-    tinchlantiruvchi xabar ko'rsatamiz - xom Python xatosi o'rniga."""
-    if isinstance(e, concurrent.futures.TimeoutError) or "Timeout" in type(e).__name__:
-        return (
-            "⚠️ Google'ning AI xizmati hozir sekinlashib qolgan (bir necha marta "
-            "qayta urinib ko'rdik, baribir javob kelmadi). Bu vaqtinchalik, "
-            "Google tomonidagi muammo. Iltimos, bir necha daqiqadan so'ng "
-            "g'oyangizni qayta yuboring."
+def _build_prompt(idea_text: str, context_block: str, extra_facts: str, regenerate_note: str = "") -> str:
+    extra_facts_block = (
+        f"\nINTERNETDAN TOPILGAN QO'SHIMCHA MA'LUMOTLAR (agar mos va ishonchli bo'lsa ishlat,\n"
+        f"aks holda e'tiborsiz qoldir):\n{extra_facts}\n"
+        if extra_facts else ""
+    )
+    return f"""Sen O'zbek tilida Telegram kanali uchun professional kontent yozuvchisisan.
+Loyiha: Yangiqo'rg'on tumani Ma'naviyat va ma'rifat markazi rasmiy Telegram kanali.
+
+RUBRIKALAR JADVALI:
+{RUBRIKALAR_JADVALI}
+
+USLUB QOIDALARI:
+{USLUB_QOIDALARI}
+
+CONTEXT MANBALAR (ustuvor manba, faktlarni birinchi navbatda shundan ol):
+{context_block}
+{extra_facts_block}
+FOYDALANUVCHI G'OYASI:
+{idea_text}
+
+{regenerate_note}
+
+Vazifa:
+1. Yuqoridagi g'oya va context'ga qarab, jadvaldagi 6 ta rubrikadan ENG MOS keladiganini tanla.
+2. Shu rubrikaga mos, tayyor holda kanalga joylash mumkin bo'lgan to'liq post matnini yoz
+   (sarlavha, emoji va formatlashni Telegram uslubida, oshirib yubormasdan, ishlat).
+3. Post mavzusiga mos, matnsiz (harflarsiz), professional ko'rinishdagi rasm uchun ingliz tilida
+   qisqa vizual tavsif (image prompt) yoz.
+
+Javobni FAQAT berilgan JSON sxemasi bo'yicha qaytar."""
+
+
+def _search_extra_facts(idea_text: str) -> str:
+    """2-BOSQICH: Internetdan (Google Search grounding orqali) g'oyaga oid dolzarb,
+    aniq faktlarni qidiradi. Agar bu ishlamasa (tarmoq, kvota va h.k.), botni
+    to'xtatmaslik uchun bo'sh satr qaytaradi - bu holda post faqat statik context
+    fayllari asosida yoziladi, hech narsa buzilmaydi."""
+    try:
+        response = _generate_with_retry(
+            TEXT_MODEL,
+            contents=(
+                "Quyidagi post g'oyasi bilan bog'liq, ishonchli manbalardagi 2-4 ta aniq, "
+                "dolzarb fakt, sana yoki iqtibos toping (muallif/sana kabi tafsilotlar bilan). "
+                "Faqat O'zbek tilida, qisqa ro'yxat qilib yozing, boshqa hech qanday izoh "
+                f"qo'shmang. Agar mos, ishonchli ma'lumot topilmasa, bo'sh javob qaytaring.\n\n"
+                f"G'OYA: {idea_text}"
+            ),
+            config_obj=types.GenerateContentConfig(
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+            ),
+            max_retries=1,
+            timeout_seconds=20,
         )
-    return (
-        f"⚠️ Xatolik yuz berdi: {e or type(e).__name__}. "
-        f"Iltimos, birozdan so'ng qayta urinib ko'ring."
-    )
+        return (response.text or "").strip()
+    except Exception as e:
+        logger.warning("Internetdan qidirishda xatolik (context'siz davom etiladi): %s", e)
+        return ""
 
 
-async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate_note: str = ""):
-    data = await run_in_threadpool(gemini_service.generate_post, idea_text, regenerate_note)
-    image_bytes = await run_in_threadpool(gemini_service.generate_image, data["image_prompt"])
-
-    post_id = await db.create_post(
-        idea_text=idea_text,
-        rubrika=data["rubrika"],
-        post_text=data["post_text"],
-        image_prompt=data["image_prompt"],
-        image_bytes=image_bytes,
-        created_by=created_by,
-        delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
-    )
-
-    caption = f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}"
-    message_ids = {}
-    for admin_id in config.ADMIN_IDS:
-        try:
-            result = await telegram_service.send_photo(
-                admin_id, image_bytes, caption, telegram_service.cancel_regen_keyboard(post_id)
-            )
-            message_ids[str(admin_id)] = result["message_id"]
-        except Exception as e:
-            logger.error("Admin %s ga yuborishda xatolik: %s", admin_id, e)
-    await db.set_admin_message_ids(post_id, message_ids)
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "approved": {"type": "boolean"},
+        "feedback": {
+            "type": "string",
+            "description": "approved=false bo'lsa, nimani tuzatish kerakligi haqida aniq "
+                            "ko'rsatma. approved=true bo'lsa, bo'sh qoldirish mumkin.",
+        },
+    },
+    "required": ["approved", "feedback"],
+}
 
 
-async def _regenerate_and_update(post_id: int):
-    post = await db.get_post(post_id)
-    if post is None or post["status"] != "pending":
-        return None
+def _review_post(data: dict, idea_text: str) -> dict:
+    """4-BOSQICH: Sifat nazorati. Yozilgan postni USLUB QOIDALARI'ga va rubrikaga
+    mosligiga qarab tekshiradi - AI-uslubiga o'xshab qolgan klishelarni tutib oladi.
+    Bu bosqich xato bersa, postni "o'tdi" deb hisoblab, jarayonni to'xtatmaymiz."""
+    prompt = f"""Sen qattiqqo'l tahririyat muharririsan. Quyidagi tayyor postni tekshir.
 
-    regenerate_note = (
-        "MUHIM: bu qayta yaratish so'rovi. Oldingi variantdan sezilarli farq qiladigan, "
-        "yangi burchakdan yozilgan variant tayyorla (mavzuni takrorlama, faqat ifodani o'zgartir)."
-    )
-    data = await run_in_threadpool(gemini_service.generate_post, post["idea_text"], regenerate_note)
-    image_bytes = await run_in_threadpool(gemini_service.generate_image, data["image_prompt"])
+USLUB QOIDALARI (shularga rioya qilinishi shart):
+{USLUB_QOIDALARI}
 
-    await db.update_post_content(
-        post_id=post_id,
-        rubrika=data["rubrika"],
-        post_text=data["post_text"],
-        image_prompt=data["image_prompt"],
-        image_bytes=image_bytes,
-        delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
-    )
+FOYDALANUVCHI G'OYASI: {idea_text}
 
-    caption = f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}"
-    message_ids = post["admin_message_ids"] or {}
-    for chat_id_str, message_id in message_ids.items():
-        try:
-            await telegram_service.edit_message_media(
-                int(chat_id_str), message_id, image_bytes, caption,
-                telegram_service.cancel_regen_keyboard(post_id),
-            )
-        except Exception as e:
-            logger.error("Regenerate xabarini yangilashda xatolik: %s", e)
+TEKSHIRILADIGAN POST:
+Rubrika: {data.get('rubrika')}
+Matn: {data.get('post_text')}
+
+Tekshir:
+1. Matn sun'iy intellekt yozganiga o'xshab qolmaganmi (klishe iboralar, sun'iy/robotsimon ohang)?
+2. Rubrika g'oyaga chindan ham mosmi?
+3. Uzunlik va format Telegram post uchun qulaymi (oshirib yuborilmaganmi)?
+
+Agar hammasi yaxshi bo'lsa approved=true qaytar. Aks holda approved=false va feedback'da
+aniq nima tuzatish kerakligini yoz."""
+
+    try:
+        response = _generate_with_retry(
+            TEXT_MODEL,
+            contents=prompt,
+            config_obj=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=REVIEW_SCHEMA,
+            ),
+            max_retries=2,
+            timeout_seconds=25,
+        )
+        return json.loads(response.text)
+    except Exception as e:
+        logger.warning("Sifat nazorati bosqichida xatolik (post shundayligicha qoldiriladi): %s", e)
+        return {"approved": True, "feedback": ""}
+
+
+MAX_QC_ATTEMPTS = 2  # 1-yozish + kerak bo'lsa 1-qayta yozish (sifat nazorati rad etsa)
+
+
+def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
+    """To'liq konveyer: 1) statik context, 2) internet qidiruvi, 3) yozish,
+    4) sifat nazorati (kerak bo'lsa avtomatik qayta yozish)."""
+    context_block = pick_relevant_context(idea_text)
+    extra_facts = _search_extra_facts(idea_text)
+
+    note = regenerate_note
+    data: dict = {}
+    for attempt in range(1, MAX_QC_ATTEMPTS + 1):
+        prompt = _build_prompt(idea_text, context_block, extra_facts, note)
+        response = _generate_with_retry(
+            TEXT_MODEL,
+            contents=prompt,
+            config_obj=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=POST_SCHEMA,
+            ),
+        )
+        data = json.loads(response.text)
+
+        review = _review_post(data, idea_text)
+        if review.get("approved", True):
+            break
+
+        logger.info(
+            "Sifat nazorati postni rad etdi (%d/%d-urinish): %s",
+            attempt, MAX_QC_ATTEMPTS, review.get("feedback"),
+        )
+        note = (
+            f"MUHIM: oldingi variant sifat nazoratidan o'tmadi. Muharrir izohi: "
+            f"\"{review.get('feedback')}\". Shu kamchiliklarni albatta tuzat."
+        )
+
     return data
 
 
-@app.post("/webhook/{secret}")
-async def webhook(secret: str, request: Request):
-    if secret != config.WEBHOOK_SECRET:
-        raise HTTPException(status_code=403, detail="forbidden")
-
-    update = await request.json()
-
-    # Telegram ba'zan bir xil update'ni qayta-qayta yuboradi (masalan, bot javob
-    # berishi 60 soniyadan sekinroq bo'lsa - Render "uyg'onishi" + rasm generatsiyasi
-    # shuncha vaqt olishi mumkin). Shuning uchun har bir update_id faqat bir marta
-    # qayta ishlanadi - aks holda bitta g'oyadan bir nechta post yaratilaveradi.
-    update_id = update.get("update_id")
-    if update_id is not None:
-        is_new = await db.try_mark_update_processed(update_id)
-        if not is_new:
-            logger.info("Takroriy update e'tiborsiz qoldirildi: %s", update_id)
-            return {"ok": True}
-
-    if "message" in update:
-        msg = update["message"]
-        sender_id = msg.get("from", {}).get("id")
-        text = msg.get("text", "")
-
-        if not text:
-            return {"ok": True}
-
-        if text.startswith("/start"):
-            await telegram_service.send_message(
-                sender_id,
-                "Salom! Menga post g'oyasini yozing - men uni tahlil qilib, rasm bilan tayyor "
-                "post ko'rinishida sizga yuboraman. 1 soat ichida hech narsa qilmasangiz, "
-                "post avtomatik ravishda kanalga joylanadi.",
-            )
-            return {"ok": True}
-
-        if not _is_admin(sender_id):
-            await telegram_service.send_message(sender_id, "Kechirasiz, sizda bu botdan foydalanish huquqi yo'q.")
-            return {"ok": True}
-
-        await telegram_service.send_message(sender_id, "⏳ G'oyangiz qabul qilindi, post tayyorlanmoqda...")
-
-        # MUHIM: og'ir ishni (Gemini matn + rasm generatsiyasi) fon vazifasi sifatida
-        # ishga tushiramiz va Telegram'ga DARHOL javob qaytaramiz. Aks holda Telegram
-        # javobni kutmasdan turib xuddi shu update'ni qayta yuborishi mumkin.
-        async def _run_generate():
-            try:
-                await _generate_and_send_preview(text, sender_id)
-            except Exception as e:
-                logger.exception("Post yaratishda xatolik")
-                try:
-                    await telegram_service.send_message(sender_id, _friendly_error_message(e))
-                except Exception:
-                    pass
-
-        asyncio.create_task(_run_generate())
-        return {"ok": True}
-
-    if "callback_query" in update:
-        cq = update["callback_query"]
-        sender_id = cq["from"]["id"]
-        data = cq.get("data", "")
-
-        if not _is_admin(sender_id):
-            await telegram_service.answer_callback_query(cq["id"], "Ruxsat yo'q")
-            return {"ok": True}
-
-        if ":" not in data:
-            await telegram_service.answer_callback_query(cq["id"])
-            return {"ok": True}
-
-        action, post_id_str = data.split(":", 1)
-        post_id = int(post_id_str)
-        post = await db.get_post(post_id)
-
-        if post is None:
-            await telegram_service.answer_callback_query(cq["id"], "Post topilmadi")
-            return {"ok": True}
-
-        if post["status"] != "pending":
-            await telegram_service.answer_callback_query(cq["id"], "Bu post bo'yicha qaror allaqachon qabul qilingan")
-            return {"ok": True}
-
-        if action == "cancel":
-            await db.set_status(post_id, "cancelled")
-            caption = f"❌ <b>Bekor qilindi</b>\n\n{post['post_text']}"
-            message_ids = post["admin_message_ids"] or {}
-            for chat_id_str, message_id in message_ids.items():
-                try:
-                    await telegram_service.edit_message_caption(int(chat_id_str), message_id, caption, None)
-                except Exception:
-                    pass
-            await telegram_service.answer_callback_query(cq["id"], "Bekor qilindi")
-
-        elif action == "regen":
-            await telegram_service.answer_callback_query(cq["id"], "Qayta yaratilmoqda...")
-
-            async def _run_regen():
-                try:
-                    await _regenerate_and_update(post_id)
-                except Exception as e:
-                    logger.exception("Regenerate xatolik")
-                    message_ids = (post["admin_message_ids"] or {}) if post else {}
-                    error_text = _friendly_error_message(e)
-                    if message_ids:
-                        for chat_id_str in message_ids:
-                            try:
-                                await telegram_service.send_message(int(chat_id_str), error_text)
-                            except Exception:
-                                pass
-                    else:
-                        try:
-                            await telegram_service.send_message(sender_id, error_text)
-                        except Exception:
-                            pass
-
-            asyncio.create_task(_run_regen())
-
-        return {"ok": True}
-
-    return {"ok": True}
-
-
-@app.get("/cron/{secret}")
-async def cron_check(secret: str):
-    if secret != config.CRON_SECRET:
-        raise HTTPException(status_code=403, detail="forbidden")
-
-    due_posts = await db.get_due_posts()
-    published = []
-    for post in due_posts:
-        try:
-            await telegram_service.send_photo(config.TELEGRAM_CHANNEL, post["image_bytes"], post["post_text"])
-            await db.mark_published(post["id"])
-            published.append(post["id"])
-
-            note = f"✅ <b>Avtomatik joylandi</b>\n\n{post['post_text']}"
-            message_ids = post["admin_message_ids"] or {}
-            for chat_id_str, message_id in message_ids.items():
-                try:
-                    await telegram_service.edit_message_caption(int(chat_id_str), message_id, note, None)
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.exception("Postni joylashda xatolik: %s", post["id"])
-
-    return {"checked": len(due_posts), "published": published}
+def generate_image(image_prompt: str) -> bytes:
+    full_prompt = (
+        f"{image_prompt}. Professional, premium look, no text or letters anywhere in the image, "
+        f"clean composition, suitable as a Telegram channel post cover image."
+    )
+    response = _generate_with_retry(
+        IMAGE_MODEL,
+        contents=full_prompt,
+        config_obj=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
+        timeout_seconds=45,
+    )
+    for candidate in (response.candidates or []):
+        content = getattr(candidate, "content", None)
+        if content is None:
+            continue
+        for part in (content.parts or []):
+            inline_data = getattr(part, "inline_data", None)
+            if inline_data is not None and inline_data.data:
+                data = inline_data.data
+                if isinstance(data, str):
+                    return base64.b64decode(data)
+                return data
+    raise RuntimeError("Gemini rasm qaytarmadi")
