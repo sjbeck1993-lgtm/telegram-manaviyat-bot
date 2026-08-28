@@ -3,26 +3,32 @@ import concurrent.futures
 import json
 import logging
 import time
+from io import BytesIO
+from pathlib import Path
 
 from google import genai
 from google.genai import types
 
+try:
+    from PIL import Image
+except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa ham dastur buzilmasin
+    Image = None
+
 from . import config
-from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_context
+from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_context, pick_relevant_image
+
+# "Yangiqo'rg'on tarixidan" - joyning o'ziga oid rubrika, shuning uchun bu yerda
+# sun'iy intellekt tomonidan "o'ylab chiqarilgan" rasm o'rniga context/images/
+# papkasidagi HAQIQIY rasmlardan foydalaniladi (agar mavjud bo'lsa).
+REAL_PHOTO_RUBRIKALAR = {"Yangiqo'rg'on tarixidan"}
+
+# Barcha postlardagi rasmlarga qo'yiladigan logotip shu manzilda kutiladi.
+LOGO_PATH = Path(__file__).resolve().parent.parent / "context" / "branding" / "logo.png"
 
 logger = logging.getLogger("gemini_service")
 
 _client: genai.Client | None = None
 
-# MUHIM: Google 2026-yil iyunida yangi "Interactions API"ni chiqargan edi, lekin bu API
-# hozircha juda beqaror - so'rovlar necha daqiqalab osilib qolishi, tasodifiy 401/500
-# xatolar berishi Google'ning o'z rivojlantiruvchilar forumida ham tan olingan, hech
-# qanday tuzatish muddati e'lon qilinmagan muammo.
-# Eski, ancha uzoq vaqtdan beri ishlatilayotgan va mustahkamlangan "Models API"
-# (generate_content) esa Google tomonidan hali ham TO'LIQ qo'llab-quvvatlanadi
-# (deprecatsiya rejasi yo'q) - shuning uchun ishonchlilik uchun ana shu, "legacy"
-# lekin ancha barqaror usulga qaytamiz. Bir xil hisob, bir xil billing - faqat
-# chaqiruv usuli o'zgaradi.
 TEXT_MODEL = "gemini-3.6-flash"
 IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2"
 
@@ -34,10 +40,6 @@ def get_client() -> genai.Client:
     return _client
 
 
-# Google SDK'ning o'z "timeout" sozlamasi ishlamasligi tan olingan nosozlik
-# (googleapis/python-genai#911), shuning uchun o'zimiz alohida thread orqali
-# qattiq vaqt chegarasi qo'yamiz - agar javob CALL_TIMEOUT_SECONDS ichida kelmasa,
-# kutib o'tirmasdan darhol qayta uramiz.
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 3
 CALL_TIMEOUT_SECONDS = 30
@@ -130,10 +132,6 @@ Javobni FAQAT berilgan JSON sxemasi bo'yicha qaytar."""
 
 
 def _search_extra_facts(idea_text: str) -> str:
-    """2-BOSQICH: Internetdan (Google Search grounding orqali) g'oyaga oid dolzarb,
-    aniq faktlarni qidiradi. Agar bu ishlamasa (tarmoq, kvota va h.k.), botni
-    to'xtatmaslik uchun bo'sh satr qaytaradi - bu holda post faqat statik context
-    fayllari asosida yoziladi, hech narsa buzilmaydi."""
     try:
         response = _generate_with_retry(
             TEXT_MODEL,
@@ -171,9 +169,6 @@ REVIEW_SCHEMA = {
 
 
 def _review_post(data: dict, idea_text: str) -> dict:
-    """4-BOSQICH: Sifat nazorati. Yozilgan postni USLUB QOIDALARI'ga va rubrikaga
-    mosligiga qarab tekshiradi - AI-uslubiga o'xshab qolgan klishelarni tutib oladi.
-    Bu bosqich xato bersa, postni "o'tdi" deb hisoblab, jarayonni to'xtatmaymiz."""
     prompt = f"""Sen qattiqqo'l tahririyat muharririsan. Quyidagi tayyor postni tekshir.
 
 USLUB QOIDALARI (shularga rioya qilinishi shart):
@@ -214,8 +209,6 @@ MAX_QC_ATTEMPTS = 2  # 1-yozish + kerak bo'lsa 1-qayta yozish (sifat nazorati ra
 
 
 def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
-    """To'liq konveyer: 1) statik context, 2) internet qidiruvi, 3) yozish,
-    4) sifat nazorati (kerak bo'lsa avtomatik qayta yozish)."""
     context_block = pick_relevant_context(idea_text)
     extra_facts = _search_extra_facts(idea_text)
 
@@ -246,7 +239,17 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
             f"\"{review.get('feedback')}\". Shu kamchiliklarni albatta tuzat."
         )
 
+    data["post_text"] = _append_channel_cta(data["post_text"])
     return data
+
+
+def _append_channel_cta(post_text: str) -> str:
+    channel_username = (config.TELEGRAM_CHANNEL or "").lstrip("@")
+    if not channel_username:
+        return post_text
+    link = f"https://t.me/{channel_username}"
+    cta = f"\n\n📢 Yangiliklardan xabardor bo'lish uchun bizga qo'shiling: {link}"
+    return post_text.rstrip() + cta
 
 
 def generate_image(image_prompt: str) -> bytes:
@@ -272,3 +275,40 @@ def generate_image(image_prompt: str) -> bytes:
                     return base64.b64decode(data)
                 return data
     raise RuntimeError("Gemini rasm qaytarmadi")
+
+
+def _add_logo_watermark(image_bytes: bytes) -> bytes:
+    if Image is None or not LOGO_PATH.exists():
+        return image_bytes
+    try:
+        base = Image.open(BytesIO(image_bytes)).convert("RGBA")
+        logo = Image.open(LOGO_PATH).convert("RGBA")
+
+        logo_width = max(1, int(base.width * 0.16))
+        logo_height = max(1, int(logo.height * (logo_width / logo.width)))
+        logo = logo.resize((logo_width, logo_height), Image.LANCZOS)
+
+        margin = int(base.width * 0.03)
+        position = (base.width - logo_width - margin, base.height - logo_height - margin)
+
+        base.alpha_composite(logo, dest=position)
+
+        output = BytesIO()
+        base.convert("RGB").save(output, format="JPEG", quality=92)
+        return output.getvalue()
+    except Exception:
+        logger.warning("Logotipni rasmga qo'yishda xatolik, logotipsiz davom etiladi", exc_info=True)
+        return image_bytes
+
+
+def get_post_image(rubrika: str, idea_text: str, image_prompt: str) -> bytes:
+    if rubrika in REAL_PHOTO_RUBRIKALAR:
+        real_photo = pick_relevant_image(idea_text)
+        if real_photo is not None:
+            logger.info("'%s' rubrikasi uchun haqiqiy rasm ishlatildi (AI emas)", rubrika)
+            return _add_logo_watermark(real_photo)
+        logger.info(
+            "'%s' rubrikasi uchun context/images/ papkasida rasm topilmadi - "
+            "AI orqali generatsiya qilinadi", rubrika,
+        )
+    return _add_logo_watermark(generate_image(image_prompt))
