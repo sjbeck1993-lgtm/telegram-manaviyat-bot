@@ -302,9 +302,9 @@ def _add_logo_watermark(image_bytes: bytes) -> bytes:
         return image_bytes
 
 
-def get_post_image(rubrika: str, idea_text: str, image_prompt: str) -> bytes:
+def get_post_image(rubrika: str, search_text: str, image_prompt: str) -> bytes:
     if rubrika in REAL_PHOTO_RUBRIKALAR:
-        real_photo = pick_relevant_image(idea_text)
+             real_photo = pick_relevant_image(search_text)
         if real_photo is not None:
             logger.info("'%s' rubrikasi uchun haqiqiy rasm ishlatildi (AI emas)", rubrika)
             return _add_logo_watermark(real_photo)
