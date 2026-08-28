@@ -239,6 +239,7 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
             f"\"{review.get('feedback')}\". Shu kamchiliklarni albatta tuzat."
         )
 
+        data["image_search_text"] = data["post_text"]
     data["post_text"] = _append_channel_cta(data["post_text"])
     return data
 
