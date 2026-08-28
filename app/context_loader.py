@@ -34,8 +34,17 @@ RUBRIKALAR_JADVALI = """
 USLUB_QOIDALARI = """
 - Til: o'zbek tili, lotin yozuvi. "oʻ" va "gʻ" belgilarini (U+02BB) to'g'ri ishlat, oddiy apostrofdan foydalanma.
 - Matn tabiiy, inson yozgandek, mazmunli va Telegram formatiga mos bo'lsin.
-- "Bugun biz...", "Aziz yurtdoshlar...", "Shuni alohida ta'kidlash joizki..." kabi AI'ga xos
-  klishelarni ishlatma. Bir xil gap tuzilmalarini takrorlama.
+- "Bugun biz...", "Aziz yurtdoshlar...", "Shuni alohida ta'kidlash joizki...",
+  "Tumanimizdagi ko'plab..." kabi zerikarli, AI'ga xos klishe kirish jumlalarini ishlatma.
+  Bir xil gap tuzilmalarini takrorlama.
+- HOOK (KUCHLI BOSHLANISH) SHART: post birinchi jumlasidayoq o'quvchini ushlab qolishi kerak -
+  qiziqarli savol, kutilmagan fakt yoki jonli sahna bilan boshla. Masalan: "Nega bu qishloq
+  aynan shu nom bilan atalgan, bilasizmi?" kabi. Umumiy, sekin, tavsifiy kirishlardan qoch.
+- Postni bo'sh, umumiy xulosa jumlasi bilan tugatma (masalan "Hududimizning har bir go'shasi
+  o'ziga xos boy tarixga ega" kabi ma'nosiz klishe yakunlar taqiqlanadi). Buning o'rniga
+  post aniq fakt bilan yakunlansin va, imkon qadar, o'quvchini izoh qoldirishga undaydigan
+  qisqa savol qo'sh (masalan: "Sizningcha, yana qaysi joy nomlari qiziqarli tarixga ega?").
+  Bu izohlar sonini oshirish uchun muhim.
 - Context'da mavjud bo'lmagan faktlarni, sana, ism yoki tashkilot nomini o'zboshimchalik bilan
   o'ylab topma. Agar aniq manba bo'lmasa, umumiy ma'lum va ishonchli faktlardan ehtiyotkorlik
   bilan foydalan yoki mavzuni umumiyroq shaklda yorit.
@@ -163,8 +172,9 @@ def _load_images_manifest() -> dict[str, str]:
     Format: har bir qatorda TAB bilan ajratilgan
         fayl_nomi.jpg<TAB>...<TAB>tavsif/kalit so'zlar matni
     (masalan "Yangiqo'rg'onnoma" qo'llanmasidan chiqarilgan rasmlar uchun shu
-    rasm joylashgan sahifadagi matn). Fayl mavjud bo'lmasa, bo'sh lug'at
-    qaytadi va faqat fayl nomi bo'yicha moslashtirishga qaytiladi."""
+    rasm joylashgan sahifadagi matn - qarang: extract_pdf_context.py).
+    Fayl mavjud bo'lmasa, bo'sh lug'at qaytadi va faqat fayl nomi bo'yicha
+    moslashtirishga qaytiladi."""
     if not IMAGES_MANIFEST_PATH.exists():
         return {}
     manifest: dict[str, str] = {}

@@ -6,6 +6,7 @@ import time
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 from google import genai
 from google.genai import types
 
@@ -14,7 +15,7 @@ try:
 except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa ham dastur buzilmasin
     Image = None
 
-from . import config
+from . import config, infographic
 from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_context, pick_relevant_image
 
 # "Yangiqo'rg'on tarixidan" - joyning o'ziga oid rubrika, shuning uchun bu yerda
@@ -29,6 +30,21 @@ logger = logging.getLogger("gemini_service")
 
 _client: genai.Client | None = None
 
+# MUHIM: Google 2026-yil iyunida yangi "Interactions API"ni chiqargan edi, lekin bu API
+# hozircha juda beqaror - so'rovlar necha daqiqalab osilib qolishi, tasodifiy 401/500
+# xatolar berishi Google'ning o'z rivojlantiruvchilar forumida ham tan olingan, hech
+# qanday tuzatish muddati e'lon qilinmagan muammo.
+# Eski, ancha uzoq vaqtdan beri ishlatilayotgan va mustahkamlangan "Models API"
+# (generate_content) esa Google tomonidan hali ham TO'LIQ qo'llab-quvvatlanadi
+# (deprecatsiya rejasi yo'q) - shuning uchun ishonchlilik uchun ana shu, "legacy"
+# lekin ancha barqaror usulga qaytamiz. Bir xil hisob, bir xil billing - faqat
+# chaqiruv usuli o'zgaradi.
+# MUHIM (2-marta tuzatish): "gemini-2.5-flash" 2026-yil avgustidan boshlab yangi
+# (avgustdan keyin ochilgan) hisoblar uchun butunlay o'chirilgan ekan (404 xato
+# bilan tasdiqlandi). Google buning o'rniga "gemini-3.6-flash"ni tavsiya qiladi -
+# bu ham xuddi shu eski, barqaror generate_content (Models API) usuli bilan
+# ishlaydi, faqat model nomi yangilanadi. Rasm modeli (Nano Banana) bo'yicha
+# bunday cheklov yo'q - "gemini-3.1-flash-image" barcha hisoblar uchun ochiq.
 TEXT_MODEL = "gemini-3.6-flash"
 IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2"
 
@@ -40,6 +56,10 @@ def get_client() -> genai.Client:
     return _client
 
 
+# Google SDK'ning o'z "timeout" sozlamasi ishlamasligi tan olingan nosozlik
+# (googleapis/python-genai#911), shuning uchun o'zimiz alohida thread orqali
+# qattiq vaqt chegarasi qo'yamiz - agar javob CALL_TIMEOUT_SECONDS ichida kelmasa,
+# kutib o'tirmasdan darhol qayta uramiz.
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 3
 CALL_TIMEOUT_SECONDS = 30
@@ -132,6 +152,10 @@ Javobni FAQAT berilgan JSON sxemasi bo'yicha qaytar."""
 
 
 def _search_extra_facts(idea_text: str) -> str:
+    """2-BOSQICH: Internetdan (Google Search grounding orqali) g'oyaga oid dolzarb,
+    aniq faktlarni qidiradi. Agar bu ishlamasa (tarmoq, kvota va h.k.), botni
+    to'xtatmaslik uchun bo'sh satr qaytaradi - bu holda post faqat statik context
+    fayllari asosida yoziladi, hech narsa buzilmaydi."""
     try:
         response = _generate_with_retry(
             TEXT_MODEL,
@@ -169,6 +193,9 @@ REVIEW_SCHEMA = {
 
 
 def _review_post(data: dict, idea_text: str) -> dict:
+    """4-BOSQICH: Sifat nazorati. Yozilgan postni USLUB QOIDALARI'ga va rubrikaga
+    mosligiga qarab tekshiradi - AI-uslubiga o'xshab qolgan klishelarni tutib oladi.
+    Bu bosqich xato bersa, postni "o'tdi" deb hisoblab, jarayonni to'xtatmaymiz."""
     prompt = f"""Sen qattiqqo'l tahririyat muharririsan. Quyidagi tayyor postni tekshir.
 
 USLUB QOIDALARI (shularga rioya qilinishi shart):
@@ -209,6 +236,8 @@ MAX_QC_ATTEMPTS = 2  # 1-yozish + kerak bo'lsa 1-qayta yozish (sifat nazorati ra
 
 
 def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
+    """To'liq konveyer: 1) statik context, 2) internet qidiruvi, 3) yozish,
+    4) sifat nazorati (kerak bo'lsa avtomatik qayta yozish)."""
     context_block = pick_relevant_context(idea_text)
     extra_facts = _search_extra_facts(idea_text)
 
@@ -239,7 +268,15 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
             f"\"{review.get('feedback')}\". Shu kamchiliklarni albatta tuzat."
         )
 
-        data["image_search_text"] = data["post_text"]
+    # Sifat nazoratidan o'tgan "toza" matnga endi doim bir xil, ishonchli kanal
+    # havolasini qo'shamiz - buni AI'ga yozdirmaymiz, chunki u har safar boshqacha
+    # yozishi yoki havolani noto'g'ri keltirishi mumkin.
+    # Rasm tanlashda foydalanuvchining qisqa buyrug'i emas (masalan "tayyorla" kabi
+    # umumiy so'zlar hech narsani anglatmaydi), balki AI yozgan TO'LIQ POST MATNI
+    # ishlatiladi - unda "Ravot", "Navkent" kabi aniq joy nomlari bor va shu orqali
+    # to'g'ri rasm ancha aniqroq topiladi (avval "idea_text" ishlatilardi, shuning
+    # uchun mavzuga mos kelmaydigan tasodifiy rasm chiqib qolgan edi).
+    data["image_search_text"] = data["post_text"]
     data["post_text"] = _append_channel_cta(data["post_text"])
     return data
 
@@ -279,6 +316,11 @@ def generate_image(image_prompt: str) -> bytes:
 
 
 def _add_logo_watermark(image_bytes: bytes) -> bytes:
+    """Har bir post rasmiga (AI generatsiya qilingan bo'lsimi, haqiqiy rasm
+    bo'lsimi - farqi yo'q) o'ng-pastki burchakka logotipni qo'yadi. Logotip
+    fayli (context/branding/logo.png) hali yuklanmagan bo'lsa yoki Pillow
+    kutubxonasi o'rnatilmagan bo'lsa, rasm logotipsiz, o'zgarishsiz qaytadi -
+    bu holat botni to'xtatib qo'ymaydi."""
     if Image is None or not LOGO_PATH.exists():
         return image_bytes
     try:
@@ -302,14 +344,160 @@ def _add_logo_watermark(image_bytes: bytes) -> bytes:
         return image_bytes
 
 
+def _build_web_search_query(search_text: str) -> str:
+    """Post matnidan internet-qidiruv uchun qisqa so'rov tuzadi - avval bosh
+    harfli (atoqli) so'zlarni ustuvor oladi (joy/shaxs nomlari ko'pincha aynan
+    shular), yetarli topilmasa oddiy so'zlarga qaytadi."""
+    words = [w.strip(".,;:!?\"'()«»") for w in search_text.split()]
+    words = [w for w in words if w]
+    proper_nouns = [w for w in words if w[:1].isupper() and len(w) > 2]
+    chosen = list(dict.fromkeys(proper_nouns))[:6] if len(proper_nouns) >= 2 else words[:8]
+    query = " ".join(chosen)
+    return f"{query} tarixiy foto".strip()
+
+
+def _search_web_image(query: str) -> "bytes | None":
+    """2-BOSQICH: mahalliy context/images/ papkasida rasm topilmasa, Google
+    Custom Search (Image) API orqali internetdan izlaydi. Mualliflik huquqi
+    xavfini kamaytirish uchun FAQAT qayta ishlatish huquqi ochiq (Creative
+    Commons/jamoat mulki) deb belgilangan rasmlar bilan cheklanadi - va,
+    eng muhimi, har bir post baribir avtomatik joylanishdan oldin adminlarga
+    ko'rib chiqish uchun yuboriladi (Bekor qilish/Qayta yaratish tugmalari
+    bilan), shuning uchun mos kelmagan rasm avtomatik e'lon qilinmaydi.
+
+    API kalitlar (GOOGLE_SEARCH_API_KEY/GOOGLE_CSE_ID) hali sozlanmagan bo'lsa,
+    bu funksiya jim o'tkazib yuboriladi (bot buzilmaydi) - keyingi bosqichga
+    (infografika) o'tiladi."""
+    if not config.GOOGLE_SEARCH_API_KEY or not config.GOOGLE_CSE_ID or Image is None:
+        return None
+    try:
+        resp = httpx.get(
+            "https://www.googleapis.com/customsearch/v1",
+            params={
+                "key": config.GOOGLE_SEARCH_API_KEY,
+                "cx": config.GOOGLE_CSE_ID,
+                "q": query,
+                "searchType": "image",
+                "num": 5,
+                "rights": "cc_publicdomain|cc_attribute|cc_sharealike",
+                "safe": "active",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+        for item in items:
+            image_url = item.get("link")
+            if not image_url:
+                continue
+            try:
+                img_resp = httpx.get(image_url, timeout=10, follow_redirects=True)
+                if img_resp.status_code != 200:
+                    continue
+                content = img_resp.content
+                test_img = Image.open(BytesIO(content))
+                test_img.load()
+                if test_img.width < 300 or test_img.height < 300:
+                    continue
+                return content
+            except Exception:
+                continue
+    except Exception as e:
+        logger.warning("Internetdan rasm qidirishda xatolik (keyingi bosqichga o'tiladi): %s", e)
+    return None
+
+
+INFOGRAPHIC_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {
+            "type": "string",
+            "description": "Infografika uchun juda qisqa (3-6 so'z), diqqat tortadigan sarlavha, lotin yozuvida.",
+        },
+        "facts": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "2 dan 4 gacha juda qisqa (60 belgidan oshmasin) fakt/sana/raqam - "
+                            "to'liq gap emas, infografika uchun qisqartirilgan ibora shaklida.",
+        },
+    },
+    "required": ["title", "facts"],
+}
+
+
+def _get_infographic_facts(search_text: str) -> "dict | None":
+    try:
+        response = _generate_with_retry(
+            TEXT_MODEL,
+            contents=(
+                "Quyidagi post matnidan infografika uchun eng muhim 2-4 ta qisqa fakt/sana/"
+                "raqamni va juda qisqa (3-6 so'zli) sarlavhani ajratib ol. Har bir fakt "
+                "60 belgidan oshmasligi va to'liq gap emas, qisqa ibora bo'lishi kerak.\n\n"
+                f"POST MATNI:\n{search_text}"
+            ),
+            config_obj=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=INFOGRAPHIC_SCHEMA,
+            ),
+            max_retries=2,
+            timeout_seconds=20,
+        )
+        data = json.loads(response.text)
+        if data.get("title") and data.get("facts"):
+            return data
+    except Exception as e:
+        logger.warning("Infografika uchun fakt ajratishda xatolik: %s", e)
+    return None
+
+
+def _try_infographic(search_text: str) -> "bytes | None":
+    """3-BOSQICH: internetdan ham rasm topilmasa, postdagi faktlar asosida
+    o'zimiz (Pillow bilan, AI'siz) infografika chizamiz - qarang: infographic.py."""
+    data = _get_infographic_facts(search_text)
+    if not data:
+        return None
+    try:
+        return infographic.render_infographic(data["title"], data["facts"])
+    except Exception:
+        logger.warning("Infografika chizishda xatolik", exc_info=True)
+        return None
+
+
 def get_post_image(rubrika: str, search_text: str, image_prompt: str) -> bytes:
+    """Post uchun rasmni 4 bosqichli ustuvorlik bilan tanlaydi (joyga oid
+    rubrikalarda, masalan "Yangiqo'rg'on tarixidan"):
+      1) context/images/ papkasidagi HAQIQIY, qo'lda joylangan rasm;
+      2) topilmasa - internetdan (qayta ishlatish huquqi ochiq) haqiqiy rasm;
+      3) u ham topilmasa - postdagi faktlar asosida o'zimiz chizgan infografika;
+      4) hech biri chiqmasa - AI orqali oddiy tematik rasm generatsiyasi
+         (bu bosqich hech qachon muvaffaqiyatsiz bo'lmaydi, shuning uchun
+         funksiya har doim BIROR rasm bilan qaytadi).
+    Qaysi yo'l tanlanishidan qat'i nazar, oxirida logotip qo'yiladi.
+
+    MUHIM: search_text sifatida foydalanuvchining qisqa g'oyasi emas, balki
+    generate_post() qaytargan to'liq post matni (image_search_text) berilishi
+    kerak - aks holda "Yangiqo'rg'on tarixidan post tayyorla" kabi umumiy
+    buyruqlarda hech qanday aniq kalit so'z topilmay, mos kelmaydigan rasm
+    tanlanib qoladi."""
     if rubrika in REAL_PHOTO_RUBRIKALAR:
-             real_photo = pick_relevant_image(search_text)
+        real_photo = pick_relevant_image(search_text)
         if real_photo is not None:
-            logger.info("'%s' rubrikasi uchun haqiqiy rasm ishlatildi (AI emas)", rubrika)
+            logger.info("'%s' rubrikasi uchun mahalliy haqiqiy rasm ishlatildi", rubrika)
             return _add_logo_watermark(real_photo)
+
+        query = _build_web_search_query(search_text)
+        web_photo = _search_web_image(query)
+        if web_photo is not None:
+            logger.info("'%s' rubrikasi uchun internetdan rasm topildi: %s", rubrika, query)
+            return _add_logo_watermark(web_photo)
+
+        info_bytes = _try_infographic(search_text)
+        if info_bytes is not None:
+            logger.info("'%s' rubrikasi uchun infografika chizildi (rasm topilmadi)", rubrika)
+            return _add_logo_watermark(info_bytes)
+
         logger.info(
-            "'%s' rubrikasi uchun context/images/ papkasida rasm topilmadi - "
+            "'%s' rubrikasi uchun hech qanday manba topilmadi - "
             "AI orqali generatsiya qilinadi", rubrika,
         )
     return _add_logo_watermark(generate_image(image_prompt))

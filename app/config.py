@@ -20,3 +20,11 @@ RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
 # Postdan preview yuborilgach necha soniyadan keyin avtomatik joylanadi (standart: 1 soat)
 AUTO_PUBLISH_DELAY_SECONDS = int(os.environ.get("AUTO_PUBLISH_DELAY_SECONDS", "3600"))
+
+# IXTIYORIY: "Yangiqo'rg'on tarixidan" kabi rubrikalarda mahalliy context/images/
+# papkasida rasm topilmasa, internetdan (Google Custom Search API orqali, faqat
+# qayta ishlatish huquqi ochiq rasmlar) izlash uchun. Bo'sh qoldirilsa, bu bosqich
+# jim o'tkazib yuboriladi va bot infografika/AI generatsiyaga o'tadi - hech narsa
+# buzilmaydi. Bepul kunlik limit: 100 so'rov/kun.
+GOOGLE_SEARCH_API_KEY = os.environ.get("GOOGLE_SEARCH_API_KEY", "")
+GOOGLE_CSE_ID = os.environ.get("GOOGLE_CSE_ID", "")

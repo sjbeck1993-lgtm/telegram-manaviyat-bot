@@ -38,12 +38,21 @@ TELEGRAM_CAPTION_LIMIT = 1024
 
 
 def _safe_caption(text: str) -> str:
+    """Telegram rasm izohi (caption) 1024 belgidan oshsa, sendPhoto/editMessageMedia
+    "400 Bad Request" bilan butunlay muvaffaqiyatsiz tugaydi. Endi post matni oxiriga
+    kanal havolasi ham qo'shilgani uchun, ehtiyot chorasi sifatida shu chegaraga
+    moslab qisqartiramiz (juda kam holatlarda kerak bo'ladi, chunki AI'ga qisqa
+    yozish haqida ko'rsatma berilgan)."""
     if len(text) <= TELEGRAM_CAPTION_LIMIT:
         return text
     return text[: TELEGRAM_CAPTION_LIMIT - 1].rstrip() + "…"
 
 
 def _friendly_error_message(e: Exception) -> str:
+    """Google'ning Gemini API'si hozir vaqti-vaqti bilan juda sekinlashib,
+    hech qanday javob bermay qoladi (bu Google tomonidagi ma'lum muammo,
+    bizning tomonimizdan emas). Bunday holatda foydalanuvchiga tushunarli,
+    tinchlantiruvchi xabar ko'rsatamiz - xom Python xatosi o'rniga."""
     if isinstance(e, concurrent.futures.TimeoutError) or "Timeout" in type(e).__name__:
         return (
             "⚠️ Google'ning AI xizmati hozir sekinlashib qolgan (bir necha marta "
@@ -60,7 +69,7 @@ def _friendly_error_message(e: Exception) -> str:
 async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate_note: str = ""):
     data = await run_in_threadpool(gemini_service.generate_post, idea_text, regenerate_note)
     image_bytes = await run_in_threadpool(
-             gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
+        gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
     )
 
     post_id = await db.create_post(
@@ -97,7 +106,7 @@ async def _regenerate_and_update(post_id: int):
     )
     data = await run_in_threadpool(gemini_service.generate_post, post["idea_text"], regenerate_note)
     image_bytes = await run_in_threadpool(
-               gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
+        gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
     )
 
     await db.update_post_content(
@@ -129,6 +138,10 @@ async def webhook(secret: str, request: Request):
 
     update = await request.json()
 
+    # Telegram ba'zan bir xil update'ni qayta-qayta yuboradi (masalan, bot javob
+    # berishi 60 soniyadan sekinroq bo'lsa - Render "uyg'onishi" + rasm generatsiyasi
+    # shuncha vaqt olishi mumkin). Shuning uchun har bir update_id faqat bir marta
+    # qayta ishlanadi - aks holda bitta g'oyadan bir nechta post yaratilaveradi.
     update_id = update.get("update_id")
     if update_id is not None:
         is_new = await db.try_mark_update_processed(update_id)
@@ -159,6 +172,9 @@ async def webhook(secret: str, request: Request):
 
         await telegram_service.send_message(sender_id, "⏳ G'oyangiz qabul qilindi, post tayyorlanmoqda...")
 
+        # MUHIM: og'ir ishni (Gemini matn + rasm generatsiyasi) fon vazifasi sifatida
+        # ishga tushiramiz va Telegram'ga DARHOL javob qaytaramiz. Aks holda Telegram
+        # javobni kutmasdan turib xuddi shu update'ni qayta yuborishi mumkin.
         async def _run_generate():
             try:
                 await _generate_and_send_preview(text, sender_id)
