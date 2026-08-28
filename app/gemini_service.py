@@ -5,31 +5,38 @@ import logging
 import time
 from io import BytesIO
 from pathlib import Path
-
+ 
 import httpx
 from google import genai
 from google.genai import types
-
+ 
 try:
     from PIL import Image
 except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa ham dastur buzilmasin
     Image = None
-
-from . import config, infographic
+ 
+from . import config, infographic, scheduler
 from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_context, pick_relevant_image
-
+ 
+_KUN_NOMLARI = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
+ 
+ 
+def _current_time_str() -> str:
+    now = scheduler.now_tashkent()
+    return f"{_KUN_NOMLARI[now.weekday()]}, soat {now.strftime('%H:%M')}"
+ 
 # "Yangiqo'rg'on tarixidan" - joyning o'ziga oid rubrika, shuning uchun bu yerda
 # sun'iy intellekt tomonidan "o'ylab chiqarilgan" rasm o'rniga context/images/
 # papkasidagi HAQIQIY rasmlardan foydalaniladi (agar mavjud bo'lsa).
 REAL_PHOTO_RUBRIKALAR = {"Yangiqo'rg'on tarixidan"}
-
+ 
 # Barcha postlardagi rasmlarga qo'yiladigan logotip shu manzilda kutiladi.
 LOGO_PATH = Path(__file__).resolve().parent.parent / "context" / "branding" / "logo.png"
-
+ 
 logger = logging.getLogger("gemini_service")
-
+ 
 _client: genai.Client | None = None
-
+ 
 # MUHIM: Google 2026-yil iyunida yangi "Interactions API"ni chiqargan edi, lekin bu API
 # hozircha juda beqaror - so'rovlar necha daqiqalab osilib qolishi, tasodifiy 401/500
 # xatolar berishi Google'ning o'z rivojlantiruvchilar forumida ham tan olingan, hech
@@ -47,15 +54,15 @@ _client: genai.Client | None = None
 # bunday cheklov yo'q - "gemini-3.1-flash-image" barcha hisoblar uchun ochiq.
 TEXT_MODEL = "gemini-3.6-flash"
 IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2"
-
-
+ 
+ 
 def get_client() -> genai.Client:
     global _client
     if _client is None:
         _client = genai.Client(api_key=config.GEMINI_API_KEY)
     return _client
-
-
+ 
+ 
 # Google SDK'ning o'z "timeout" sozlamasi ishlamasligi tan olingan nosozlik
 # (googleapis/python-genai#911), shuning uchun o'zimiz alohida thread orqali
 # qattiq vaqt chegarasi qo'yamiz - agar javob CALL_TIMEOUT_SECONDS ichida kelmasa,
@@ -63,10 +70,10 @@ def get_client() -> genai.Client:
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 3
 CALL_TIMEOUT_SECONDS = 30
-
+ 
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-
-
+ 
+ 
 def _generate_with_retry(
     model: str,
     contents: str,
@@ -99,8 +106,8 @@ def _generate_with_retry(
             if attempt < max_retries:
                 time.sleep(RETRY_DELAY_SECONDS)
     raise last_exc
-
-
+ 
+ 
 POST_SCHEMA = {
     "type": "object",
     "properties": {
@@ -116,8 +123,8 @@ POST_SCHEMA = {
     },
     "required": ["rubrika", "post_text", "image_prompt"],
 }
-
-
+ 
+ 
 def _build_prompt(idea_text: str, context_block: str, extra_facts: str, regenerate_note: str = "") -> str:
     extra_facts_block = (
         f"\nINTERNETDAN TOPILGAN QO'SHIMCHA MA'LUMOTLAR (agar mos va ishonchli bo'lsa ishlat,\n"
@@ -126,31 +133,41 @@ def _build_prompt(idea_text: str, context_block: str, extra_facts: str, regenera
     )
     return f"""Sen O'zbek tilida Telegram kanali uchun professional kontent yozuvchisisan.
 Loyiha: Yangiqo'rg'on tumani Ma'naviyat va ma'rifat markazi rasmiy Telegram kanali.
-
+ 
+HOZIRGI VAQT (Toshkent): {_current_time_str()}
+ 
 RUBRIKALAR JADVALI:
 {RUBRIKALAR_JADVALI}
-
+ 
 USLUB QOIDALARI:
 {USLUB_QOIDALARI}
-
+ 
 CONTEXT MANBALAR (ustuvor manba, faktlarni birinchi navbatda shundan ol):
 {context_block}
 {extra_facts_block}
 FOYDALANUVCHI G'OYASI:
 {idea_text}
-
+ 
 {regenerate_note}
-
+ 
 Vazifa:
-1. Yuqoridagi g'oya va context'ga qarab, jadvaldagi 6 ta rubrikadan ENG MOS keladiganini tanla.
+1. Rubrikani tanlashda quyidagi tartibga rioya qil:
+   - Agar FOYDALANUVCHI G'OYASI aniq bir mavzu yoki rubrikani ko'rsatsa (masalan tarix,
+     iqtibos, viktorina, tabrik va h.k.) - vaqtdan qat'iy nazar, ALBATTA o'sha mavzuga eng
+     mos rubrikani tanla.
+   - Agar g'oya umumiy, mavzusiz so'rov bo'lsa (masalan shunchaki "post yoz", "qiziqarli
+     post ber", "biror narsa tayyorla" kabi), yuqoridagi HOZIRGI VAQTga qarab, jadvaldagi
+     VAQT ustuniga ENG YAQIN keladigan rubrikani tanla (masalan hozir kechqurun soat 17:00
+     bo'lsa, "Tun" (20:47) emas, balki "Bilasizmi" (16:57) kabi vaqtga yaqinroq rubrika
+     tanlanishi kerak) - shunda post kun vaqtiga mazmunan mos keladi.
 2. Shu rubrikaga mos, tayyor holda kanalga joylash mumkin bo'lgan to'liq post matnini yoz
    (sarlavha, emoji va formatlashni Telegram uslubida, oshirib yubormasdan, ishlat).
 3. Post mavzusiga mos, matnsiz (harflarsiz), professional ko'rinishdagi rasm uchun ingliz tilida
    qisqa vizual tavsif (image prompt) yoz.
-
+ 
 Javobni FAQAT berilgan JSON sxemasi bo'yicha qaytar."""
-
-
+ 
+ 
 def _search_extra_facts(idea_text: str) -> str:
     """2-BOSQICH: Internetdan (Google Search grounding orqali) g'oyaga oid dolzarb,
     aniq faktlarni qidiradi. Agar bu ishlamasa (tarmoq, kvota va h.k.), botni
@@ -176,8 +193,8 @@ def _search_extra_facts(idea_text: str) -> str:
     except Exception as e:
         logger.warning("Internetdan qidirishda xatolik (context'siz davom etiladi): %s", e)
         return ""
-
-
+ 
+ 
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
@@ -190,31 +207,31 @@ REVIEW_SCHEMA = {
     },
     "required": ["approved", "feedback"],
 }
-
-
+ 
+ 
 def _review_post(data: dict, idea_text: str) -> dict:
     """4-BOSQICH: Sifat nazorati. Yozilgan postni USLUB QOIDALARI'ga va rubrikaga
     mosligiga qarab tekshiradi - AI-uslubiga o'xshab qolgan klishelarni tutib oladi.
     Bu bosqich xato bersa, postni "o'tdi" deb hisoblab, jarayonni to'xtatmaymiz."""
     prompt = f"""Sen qattiqqo'l tahririyat muharririsan. Quyidagi tayyor postni tekshir.
-
+ 
 USLUB QOIDALARI (shularga rioya qilinishi shart):
 {USLUB_QOIDALARI}
-
+ 
 FOYDALANUVCHI G'OYASI: {idea_text}
-
+ 
 TEKSHIRILADIGAN POST:
 Rubrika: {data.get('rubrika')}
 Matn: {data.get('post_text')}
-
+ 
 Tekshir:
 1. Matn sun'iy intellekt yozganiga o'xshab qolmaganmi (klishe iboralar, sun'iy/robotsimon ohang)?
 2. Rubrika g'oyaga chindan ham mosmi?
 3. Uzunlik va format Telegram post uchun qulaymi (oshirib yuborilmaganmi)?
-
+ 
 Agar hammasi yaxshi bo'lsa approved=true qaytar. Aks holda approved=false va feedback'da
 aniq nima tuzatish kerakligini yoz."""
-
+ 
     try:
         response = _generate_with_retry(
             TEXT_MODEL,
@@ -230,17 +247,17 @@ aniq nima tuzatish kerakligini yoz."""
     except Exception as e:
         logger.warning("Sifat nazorati bosqichida xatolik (post shundayligicha qoldiriladi): %s", e)
         return {"approved": True, "feedback": ""}
-
-
+ 
+ 
 MAX_QC_ATTEMPTS = 2  # 1-yozish + kerak bo'lsa 1-qayta yozish (sifat nazorati rad etsa)
-
-
+ 
+ 
 def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
     """To'liq konveyer: 1) statik context, 2) internet qidiruvi, 3) yozish,
     4) sifat nazorati (kerak bo'lsa avtomatik qayta yozish)."""
     context_block = pick_relevant_context(idea_text)
     extra_facts = _search_extra_facts(idea_text)
-
+ 
     note = regenerate_note
     data: dict = {}
     for attempt in range(1, MAX_QC_ATTEMPTS + 1):
@@ -254,11 +271,11 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
             ),
         )
         data = json.loads(response.text)
-
+ 
         review = _review_post(data, idea_text)
         if review.get("approved", True):
             break
-
+ 
         logger.info(
             "Sifat nazorati postni rad etdi (%d/%d-urinish): %s",
             attempt, MAX_QC_ATTEMPTS, review.get("feedback"),
@@ -267,7 +284,7 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
             f"MUHIM: oldingi variant sifat nazoratidan o'tmadi. Muharrir izohi: "
             f"\"{review.get('feedback')}\". Shu kamchiliklarni albatta tuzat."
         )
-
+ 
     # Sifat nazoratidan o'tgan "toza" matnga endi doim bir xil, ishonchli kanal
     # havolasini qo'shamiz - buni AI'ga yozdirmaymiz, chunki u har safar boshqacha
     # yozishi yoki havolani noto'g'ri keltirishi mumkin.
@@ -279,18 +296,18 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
     data["image_search_text"] = data["post_text"]
     data["post_text"] = _append_channel_cta(data["post_text"])
     return data
-
-
+ 
+ 
 # Telegram caption chegarasi 1024. Bu yerda ancha ehtiyotkor (900) chegara
 # qo'yilgan - chunki admin preview xabarida post_text oldiga yana
 # "<b>Rubrika:</b> ...\n\n" prefiksi ham qo'shiladi (main.py'da), shuning
 # uchun bo'sh joy qoldirish kerak.
 MAX_TOTAL_CAPTION_LEN = 900
-
-
+ 
+ 
 def _append_channel_cta(post_text: str) -> str:
     """Post matni oxiriga doimiy, ishonchli kanal havolasini qo'shadi.
-
+ 
     MUHIM: agar AI (yangi qalin/iqtibos/hashtag talablari tufayli) ko'rsatilgan
     700-800 belgidan uzunroq matn yozib qo'ysa-yu, buni shu yerda hisobga
     olmasak, main.py'dagi _safe_caption umumiy matnni oxiridan qisqartirar edi -
@@ -303,7 +320,7 @@ def _append_channel_cta(post_text: str) -> str:
         return post_text
     link = f"https://t.me/{channel_username}"
     cta = f"\n\n📢 Har kuni shunday qiziqarli va foydali postlar - kanalimizga qo'shiling: {link}"
-
+ 
     max_body_len = MAX_TOTAL_CAPTION_LEN - len(cta)
     if len(post_text) > max_body_len:
         post_text = post_text[:max_body_len].rstrip()
@@ -313,10 +330,10 @@ def _append_channel_cta(post_text: str) -> str:
             closes = post_text.count(f"</{tag}>")
             if opens > closes:
                 post_text += f"</{tag}>" * (opens - closes)
-
+ 
     return post_text.rstrip() + cta
-
-
+ 
+ 
 def generate_image(image_prompt: str) -> bytes:
     full_prompt = (
         f"{image_prompt}. Professional, premium look, no text or letters anywhere in the image, "
@@ -340,8 +357,8 @@ def generate_image(image_prompt: str) -> bytes:
                     return base64.b64decode(data)
                 return data
     raise RuntimeError("Gemini rasm qaytarmadi")
-
-
+ 
+ 
 def _add_logo_watermark(image_bytes: bytes) -> bytes:
     """Har bir post rasmiga (AI generatsiya qilingan bo'lsimi, haqiqiy rasm
     bo'lsimi - farqi yo'q) o'ng-pastki burchakka logotipni qo'yadi. Logotip
@@ -353,24 +370,24 @@ def _add_logo_watermark(image_bytes: bytes) -> bytes:
     try:
         base = Image.open(BytesIO(image_bytes)).convert("RGBA")
         logo = Image.open(LOGO_PATH).convert("RGBA")
-
+ 
         logo_width = max(1, int(base.width * 0.16))
         logo_height = max(1, int(logo.height * (logo_width / logo.width)))
         logo = logo.resize((logo_width, logo_height), Image.LANCZOS)
-
+ 
         margin = int(base.width * 0.03)
         position = (base.width - logo_width - margin, base.height - logo_height - margin)
-
+ 
         base.alpha_composite(logo, dest=position)
-
+ 
         output = BytesIO()
         base.convert("RGB").save(output, format="JPEG", quality=92)
         return output.getvalue()
     except Exception:
         logger.warning("Logotipni rasmga qo'yishda xatolik, logotipsiz davom etiladi", exc_info=True)
         return image_bytes
-
-
+ 
+ 
 def _build_web_search_query(search_text: str) -> str:
     """Post matnidan internet-qidiruv uchun qisqa so'rov tuzadi - avval bosh
     harfli (atoqli) so'zlarni ustuvor oladi (joy/shaxs nomlari ko'pincha aynan
@@ -381,8 +398,8 @@ def _build_web_search_query(search_text: str) -> str:
     chosen = list(dict.fromkeys(proper_nouns))[:6] if len(proper_nouns) >= 2 else words[:8]
     query = " ".join(chosen)
     return f"{query} tarixiy foto".strip()
-
-
+ 
+ 
 def _search_web_image(query: str) -> "bytes | None":
     """2-BOSQICH: mahalliy context/images/ papkasida rasm topilmasa, Google
     Custom Search (Image) API orqali internetdan izlaydi. Mualliflik huquqi
@@ -391,7 +408,7 @@ def _search_web_image(query: str) -> "bytes | None":
     eng muhimi, har bir post baribir avtomatik joylanishdan oldin adminlarga
     ko'rib chiqish uchun yuboriladi (Bekor qilish/Qayta yaratish tugmalari
     bilan), shuning uchun mos kelmagan rasm avtomatik e'lon qilinmaydi.
-
+ 
     API kalitlar (GOOGLE_SEARCH_API_KEY/GOOGLE_CSE_ID) hali sozlanmagan bo'lsa,
     bu funksiya jim o'tkazib yuboriladi (bot buzilmaydi) - keyingi bosqichga
     (infografika) o'tiladi."""
@@ -432,8 +449,8 @@ def _search_web_image(query: str) -> "bytes | None":
     except Exception as e:
         logger.warning("Internetdan rasm qidirishda xatolik (keyingi bosqichga o'tiladi): %s", e)
     return None
-
-
+ 
+ 
 INFOGRAPHIC_SCHEMA = {
     "type": "object",
     "properties": {
@@ -450,8 +467,8 @@ INFOGRAPHIC_SCHEMA = {
     },
     "required": ["title", "facts"],
 }
-
-
+ 
+ 
 def _get_infographic_facts(search_text: str) -> "dict | None":
     try:
         response = _generate_with_retry(
@@ -475,8 +492,8 @@ def _get_infographic_facts(search_text: str) -> "dict | None":
     except Exception as e:
         logger.warning("Infografika uchun fakt ajratishda xatolik: %s", e)
     return None
-
-
+ 
+ 
 def _try_infographic(search_text: str) -> "bytes | None":
     """3-BOSQICH: internetdan ham rasm topilmasa, postdagi faktlar asosida
     o'zimiz (Pillow bilan, AI'siz) infografika chizamiz - qarang: infographic.py."""
@@ -488,8 +505,8 @@ def _try_infographic(search_text: str) -> "bytes | None":
     except Exception:
         logger.warning("Infografika chizishda xatolik", exc_info=True)
         return None
-
-
+ 
+ 
 def get_post_image(rubrika: str, search_text: str, image_prompt: str) -> bytes:
     """Post uchun rasmni 4 bosqichli ustuvorlik bilan tanlaydi (joyga oid
     rubrikalarda, masalan "Yangiqo'rg'on tarixidan"):
@@ -500,7 +517,7 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str) -> bytes:
          (bu bosqich hech qachon muvaffaqiyatsiz bo'lmaydi, shuning uchun
          funksiya har doim BIROR rasm bilan qaytadi).
     Qaysi yo'l tanlanishidan qat'i nazar, oxirida logotip qo'yiladi.
-
+ 
     MUHIM: search_text sifatida foydalanuvchining qisqa g'oyasi emas, balki
     generate_post() qaytargan to'liq post matni (image_search_text) berilishi
     kerak - aks holda "Yangiqo'rg'on tarixidan post tayyorla" kabi umumiy
@@ -511,20 +528,22 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str) -> bytes:
         if real_photo is not None:
             logger.info("'%s' rubrikasi uchun mahalliy haqiqiy rasm ishlatildi", rubrika)
             return _add_logo_watermark(real_photo)
-
+ 
         query = _build_web_search_query(search_text)
         web_photo = _search_web_image(query)
         if web_photo is not None:
             logger.info("'%s' rubrikasi uchun internetdan rasm topildi: %s", rubrika, query)
             return _add_logo_watermark(web_photo)
-
+ 
         info_bytes = _try_infographic(search_text)
         if info_bytes is not None:
             logger.info("'%s' rubrikasi uchun infografika chizildi (rasm topilmadi)", rubrika)
             return _add_logo_watermark(info_bytes)
-
+ 
         logger.info(
             "'%s' rubrikasi uchun hech qanday manba topilmadi - "
             "AI orqali generatsiya qilinadi", rubrika,
         )
     return _add_logo_watermark(generate_image(image_prompt))
+ 
+
