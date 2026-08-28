@@ -7,10 +7,33 @@ from . import config
 _pool: asyncpg.Pool | None = None
 
 
+async def _init_connection(conn: asyncpg.Connection):
+    """MUHIM: asyncpg standart holatda JSONB ustunlarni Python dict/list emas,
+    xom matn (str) sifatida qaytaradi. Shu sabab admin_message_ids ustuni
+    o'qilganda kod uni dict deb hisoblab .items() chaqirsa, "'str' object has
+    no attribute 'items'" xatosi paydo bo'lardi. Har bir yangi ulanish uchun
+    jsonb/json turlarini avtomatik dict/list'ga o'giradigan "codec" o'rnatamiz -
+    shunda butun kod bo'ylab admin_message_ids doim to'g'ri dict bo'lib keladi."""
+    await conn.set_type_codec(
+        "jsonb",
+        encoder=json.dumps,
+        decoder=json.loads,
+        schema="pg_catalog",
+    )
+    await conn.set_type_codec(
+        "json",
+        encoder=json.dumps,
+        decoder=json.loads,
+        schema="pg_catalog",
+    )
+
+
 async def get_pool() -> asyncpg.Pool:
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(config.DATABASE_URL, min_size=1, max_size=5)
+        _pool = await asyncpg.create_pool(
+            config.DATABASE_URL, min_size=1, max_size=5, init=_init_connection
+        )
         await _init_schema(_pool)
     return _pool
 
@@ -95,9 +118,13 @@ async def update_post_content(post_id: int, rubrika: str, post_text: str, image_
 async def set_admin_message_ids(post_id: int, message_ids: dict):
     pool = await get_pool()
     async with pool.acquire() as conn:
+        # MUHIM: endi ulanishda jsonb "codec" o'rnatilgan (yuqoridagi
+        # _init_connection'ga qarang) - shuning uchun bu yerda json.dumps()
+        # chaqirmaymiz, aks holda ma'lumot ikki marta kodlanib, noto'g'ri
+        # saqlanib qoladi. dict'ni to'g'ridan-to'g'ri uzatamiz.
         await conn.execute(
             "UPDATE posts SET admin_message_ids=$2::jsonb WHERE id=$1;",
-            post_id, json.dumps(message_ids),
+            post_id, message_ids,
         )
 
 
