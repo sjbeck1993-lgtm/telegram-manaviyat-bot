@@ -20,7 +20,12 @@ async def health():
 
 @app.on_event("startup")
 async def on_startup():
-    await db.get_pool()  # jadval mavjudligini tekshiradi/yaratadi
+    # Baza (Neon) vaqtincha javob bermasa ham server ishga tushsin va webhook
+    # o'rnatilsin - pool keyingi so'rovda qayta yaratiladi.
+    try:
+        await db.get_pool()  # jadval mavjudligini tekshiradi/yaratadi
+    except Exception:
+        logger.exception("Bazaga ulanib bo'lmadi (ishga tushishda) - keyinroq qayta uriniladi")
     if config.RENDER_EXTERNAL_URL:
         webhook_url = f"{config.RENDER_EXTERNAL_URL}/webhook/{config.WEBHOOK_SECRET}"
         try:
@@ -331,6 +336,28 @@ async def cron_check(secret: str):
     if secret != config.CRON_SECRET:
         raise HTTPException(status_code=403, detail="forbidden")
 
+    # cron-job.org javobni ~30 soniya kutadi, keyin "muvaffaqiyatsiz" deb
+    # hisoblaydi va ketma-ket xatolardan keyin vazifani O'ZI O'CHIRIB QO'YADI.
+    # Baza uyg'onishi va kanalga rasm yuborish shundan uzoq cho'zilishi mumkin,
+    # shuning uchun ishni fonda bajarib, darhol javob qaytaramiz.
+    asyncio.create_task(_run_cron())
+    return {"ok": True}
+
+
+_cron_lock = asyncio.Lock()
+
+
+async def _run_cron():
+    if _cron_lock.locked():
+        return  # oldingi tekshiruv hali tugamagan
+    async with _cron_lock:
+        try:
+            await _cron_check_impl()
+        except Exception:
+            logger.exception("Cron tekshiruvida xatolik")
+
+
+async def _cron_check_impl():
     due_posts = await db.get_due_posts()
     published = []
     for post in due_posts:
@@ -349,7 +376,10 @@ async def cron_check(secret: str):
             scheduled_triggered.append(entry["rubrika"])
             asyncio.create_task(_run_scheduled_post(entry))
 
-    return {"checked": len(due_posts), "published": published, "scheduled_triggered": scheduled_triggered}
+    logger.info(
+        "Cron: tekshirildi=%d, joylandi=%s, rejadagi=%s",
+        len(due_posts), published, scheduled_triggered,
+    )
 
 
 @app.get("/diag/{secret}")
