@@ -39,7 +39,22 @@
 3. Saqlang. Shu servis endi har 5 daqiqada botni "uyg'otib", muddati (1 soat) o'tgan
    postlarni avtomatik kanalga joylab turadi.
 
+### Zaxira: GitHub Actions
+cron-job.org ketma-ket xatolardan keyin vazifani o'zi o'chirib qo'yishi mumkin.
+Shunga qarshi repo'da `.github/workflows/keepalive.yml` bor. Yoqish uchun GitHub'da
+**Settings → Secrets and variables → Actions → New repository secret**:
+- **Name:** `CRON_URL`
+- **Secret:** `https://<sizning-render-manzilingiz>.onrender.com/cron/<CRON_SECRET>`
+
 ## 4. Tekshirish
 Bot username'ingizga (@rmmmpostbot) Telegram'da yozing — istalgan g'oyani yuboring.
 Bir necha soniyada rasm + matn bilan preview kelishi kerak, ostida "Bekor qilish" va
 "Qayta yaratish" tugmalari bilan.
+
+## 5. Bot ishlamay qolsa
+Brauzerda oching: `https://<sizning-render-manzilingiz>.onrender.com/diag/<CRON_SECRET>`.
+Sahifa Telegram webhook, baza (Neon), Gemini modellari va sozlamalarning holatini
+ko'rsatadi - "XATO" yozilgan joy muammo qayerdaligini bildiradi.
+
+Neon connection string'dagi `channel_binding=require` qismini kod o'zi olib tashlaydi
+(asyncpg uni tushunmaydi) - satrni o'zgartirmasdan qo'yavering.

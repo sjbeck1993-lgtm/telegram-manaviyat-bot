@@ -1,10 +1,62 @@
+import asyncio
+import functools
 import json
-import asyncpg
+import logging
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import asyncpg
 
 from . import config
 
+logger = logging.getLogger("db")
+
 _pool: asyncpg.Pool | None = None
+
+# asyncpg tushunmaydigan, lekin Neon o'z ulanish satriga qo'shib beradigan
+# parametrlar. asyncpg ularni Postgres sozlamasi sifatida yuborib yuboradi va
+# server "unrecognized configuration parameter" deb ulanishni rad etadi.
+_UNSUPPORTED_DSN_PARAMS = {"channel_binding", "options"}
+
+# Neon bepul tarifda ~5 daqiqa faoliyatsizlikdan keyin "uxlaydi" va ochiq
+# ulanishlarni uzib yuboradi. Pool'dagi eski ulanishlar shundan oldin
+# yopilsin - aks holda keyingi so'rov "connection was closed" bilan yiqiladi.
+_MAX_IDLE_SECONDS = 60
+
+
+def _clean_dsn(dsn: str) -> str:
+    parts = urlsplit(dsn)
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k not in _UNSUPPORTED_DSN_PARAMS]
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+_RETRYABLE = (
+    asyncpg.exceptions.ConnectionDoesNotExistError,
+    asyncpg.exceptions.InterfaceError,
+    asyncpg.exceptions.CannotConnectNowError,
+    asyncpg.exceptions.PostgresConnectionError,
+    asyncpg.exceptions.OperatorInterventionError,  # Neon uxlashga ketganda (admin shutdown)
+    asyncpg.exceptions.InternalClientError,  # uzilgan ulanishda protokol holati buziladi
+    ConnectionError,
+    OSError,
+    asyncio.TimeoutError,
+)
+
+
+def _retry_on_disconnect(fn):
+    """Neon uyg'onayotgan paytda birinchi so'rov uzilib qolishi mumkin -
+    bir-ikki soniya kutib qayta urinamiz."""
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        for attempt in range(1, 4):
+            try:
+                return await fn(*args, **kwargs)
+            except _RETRYABLE as e:
+                if attempt == 3:
+                    raise
+                logger.warning("Baza ulanishi uzildi (%s), %d-marta qayta urinilmoqda", e, attempt)
+                await asyncio.sleep(2 * attempt)
+    return wrapper
 
 
 async def _init_connection(conn: asyncpg.Connection):
@@ -28,13 +80,20 @@ async def _init_connection(conn: asyncpg.Connection):
     )
 
 
+@_retry_on_disconnect
 async def get_pool() -> asyncpg.Pool:
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(
-            config.DATABASE_URL, min_size=1, max_size=5, init=_init_connection
+        pool = await asyncpg.create_pool(
+            _clean_dsn(config.DATABASE_URL),
+            min_size=0,
+            max_size=5,
+            init=_init_connection,
+            max_inactive_connection_lifetime=_MAX_IDLE_SECONDS,
+            timeout=30,  # uxlab yotgan Neon uyg'onishi uchun yetarli vaqt
         )
-        await _init_schema(_pool)
+        await _init_schema(pool)
+        _pool = pool
     return _pool
 
 
@@ -78,6 +137,7 @@ async def _init_schema(pool: asyncpg.Pool):
         )
 
 
+@_retry_on_disconnect
 async def try_mark_update_processed(update_id: int) -> bool:
     """Telegram webhook update'ni "ko'rilgan" deb belgilaydi.
 
@@ -95,6 +155,7 @@ async def try_mark_update_processed(update_id: int) -> bool:
         return result.endswith(" 1")
 
 
+@_retry_on_disconnect
 async def create_post(idea_text: str, rubrika: str, post_text: str, image_prompt: str,
                        image_bytes: bytes, created_by: int, delay_seconds: int) -> int:
     pool = await get_pool()
@@ -111,6 +172,7 @@ async def create_post(idea_text: str, rubrika: str, post_text: str, image_prompt
         return row["id"]
 
 
+@_retry_on_disconnect
 async def update_post_content(post_id: int, rubrika: str, post_text: str, image_prompt: str,
                                image_bytes: bytes, delay_seconds: int):
     pool = await get_pool()
@@ -125,6 +187,7 @@ async def update_post_content(post_id: int, rubrika: str, post_text: str, image_
         )
 
 
+@_retry_on_disconnect
 async def set_admin_message_ids(post_id: int, message_ids: dict):
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -138,18 +201,21 @@ async def set_admin_message_ids(post_id: int, message_ids: dict):
         )
 
 
+@_retry_on_disconnect
 async def get_post(post_id: int):
     pool = await get_pool()
     async with pool.acquire() as conn:
         return await conn.fetchrow("SELECT * FROM posts WHERE id=$1;", post_id)
 
 
+@_retry_on_disconnect
 async def set_status(post_id: int, status: str):
     pool = await get_pool()
     async with pool.acquire() as conn:
         await conn.execute("UPDATE posts SET status=$2 WHERE id=$1;", post_id, status)
 
 
+@_retry_on_disconnect
 async def mark_published(post_id: int):
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -158,6 +224,7 @@ async def mark_published(post_id: int):
         )
 
 
+@_retry_on_disconnect
 async def try_mark_schedule_run(rubrika: str, run_date) -> bool:
     """Rejadagi (avtomatik) post shu rubrika uchun shu kunda allaqachon ishga
     tushirilganmi, tekshiradi. True - birinchi marta (davom etish kerak),
@@ -173,6 +240,7 @@ async def try_mark_schedule_run(rubrika: str, run_date) -> bool:
         return result.endswith(" 1")
 
 
+@_retry_on_disconnect
 async def get_recent_idea_texts(rubrika: str, limit: int = 5) -> list:
     """Shu rubrika uchun oxirgi marta ishlatilgan g'oyalar matnini qaytaradi -
     avtomatik post yaratishda bir xil mavzu ketma-ket takrorlanib qolmasligi
@@ -186,6 +254,7 @@ async def get_recent_idea_texts(rubrika: str, limit: int = 5) -> list:
         return [r["idea_text"] for r in rows]
 
 
+@_retry_on_disconnect
 async def get_due_posts():
     """1 soat (yoki belgilangan vaqt) o'tgan, hali 'pending' holatidagi postlar."""
     pool = await get_pool()

@@ -30,8 +30,22 @@ def _current_time_str() -> str:
 # papkasidagi HAQIQIY rasmlardan foydalaniladi (agar mavjud bo'lsa).
 REAL_PHOTO_RUBRIKALAR = {"Yangiqo'rg'on tarixidan"}
  
-# Barcha postlardagi rasmlarga qo'yiladigan logotip shu manzilda kutiladi.
-LOGO_PATH = Path(__file__).resolve().parent.parent / "context" / "branding" / "logo.png"
+# Barcha postlardagi rasmlarga qo'yiladigan logotip shu papkada kutiladi.
+# GitHub'ga yuklanganda fayl nomi "logo_1.png" bo'lib qolgan - shuning uchun
+# bir nechta nomni tekshiramiz, aks holda logotip jim tushib qolardi.
+BRANDING_DIR = Path(__file__).resolve().parent.parent / "context" / "branding"
+
+
+def _find_logo_path() -> "Path | None":
+    for name in ("logo.png", "logo_1.png"):
+        candidate = BRANDING_DIR / name
+        if candidate.exists():
+            return candidate
+    pngs = sorted(BRANDING_DIR.glob("*.png")) if BRANDING_DIR.exists() else []
+    return pngs[0] if pngs else None
+
+
+LOGO_PATH = _find_logo_path()
  
 logger = logging.getLogger("gemini_service")
  
@@ -54,6 +68,10 @@ _client: genai.Client | None = None
 # bunday cheklov yo'q - "gemini-3.1-flash-image" barcha hisoblar uchun ochiq.
 TEXT_MODEL = "gemini-3.6-flash"
 IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2"
+# Rasm modeli ba'zi hisoblarda faqat "-preview" nomi bilan ochiq bo'ladi.
+# Birinchisi 404 bersa, keyingisi sinab ko'riladi - shunda model nomi
+# sababli butun post yaratilmay qolmaydi.
+IMAGE_MODEL_CANDIDATES = [IMAGE_MODEL, "gemini-3.1-flash-image-preview"]
  
  
 def get_client() -> genai.Client:
@@ -69,7 +87,9 @@ def get_client() -> genai.Client:
 # kutib o'tirmasdan darhol qayta uramiz.
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 3
-CALL_TIMEOUT_SECONDS = 30
+# Post yozish so'rovi ~20 ming belgilik context bilan ketadi - 30 soniya
+# ba'zan yetmay, uchala urinish ham "timeout" bilan tugardi.
+CALL_TIMEOUT_SECONDS = 60
  
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
  
@@ -339,24 +359,33 @@ def generate_image(image_prompt: str) -> bytes:
         f"{image_prompt}. Professional, premium look, no text or letters anywhere in the image, "
         f"clean composition, suitable as a Telegram channel post cover image."
     )
-    response = _generate_with_retry(
-        IMAGE_MODEL,
-        contents=full_prompt,
-        config_obj=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
-        timeout_seconds=45,
-    )
-    for candidate in (response.candidates or []):
-        content = getattr(candidate, "content", None)
-        if content is None:
+    last_exc: Exception = RuntimeError("Gemini rasm qaytarmadi")
+    for model in IMAGE_MODEL_CANDIDATES:
+        try:
+            response = _generate_with_retry(
+                model,
+                contents=full_prompt,
+                config_obj=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
+                max_retries=2,
+                timeout_seconds=60,
+            )
+        except Exception as e:
+            logger.warning("Rasm modeli (%s) ishlamadi: %s", model, e)
+            last_exc = e
             continue
-        for part in (content.parts or []):
-            inline_data = getattr(part, "inline_data", None)
-            if inline_data is not None and inline_data.data:
-                data = inline_data.data
-                if isinstance(data, str):
-                    return base64.b64decode(data)
-                return data
-    raise RuntimeError("Gemini rasm qaytarmadi")
+        for candidate in (response.candidates or []):
+            content = getattr(candidate, "content", None)
+            if content is None:
+                continue
+            for part in (content.parts or []):
+                inline_data = getattr(part, "inline_data", None)
+                if inline_data is not None and inline_data.data:
+                    data = inline_data.data
+                    if isinstance(data, str):
+                        return base64.b64decode(data)
+                    return data
+        last_exc = RuntimeError(f"Gemini ({model}) rasm qaytarmadi")
+    raise last_exc
  
  
 def _add_logo_watermark(image_bytes: bytes) -> bytes:
@@ -365,7 +394,7 @@ def _add_logo_watermark(image_bytes: bytes) -> bytes:
     fayli (context/branding/logo.png) hali yuklanmagan bo'lsa yoki Pillow
     kutubxonasi o'rnatilmagan bo'lsa, rasm logotipsiz, o'zgarishsiz qaytadi -
     bu holat botni to'xtatib qo'ymaydi."""
-    if Image is None or not LOGO_PATH.exists():
+    if Image is None or LOGO_PATH is None or not LOGO_PATH.exists():
         return image_bytes
     try:
         base = Image.open(BytesIO(image_bytes)).convert("RGBA")
@@ -544,6 +573,34 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str) -> bytes:
             "'%s' rubrikasi uchun hech qanday manba topilmadi - "
             "AI orqali generatsiya qilinadi", rubrika,
         )
-    return _add_logo_watermark(generate_image(image_prompt))
+    try:
+        return _add_logo_watermark(generate_image(image_prompt))
+    except Exception:
+        # AI rasm bera olmasa ham post yo'qolmasin: avval infografika, u ham
+        # bo'lmasa - brend ranglaridagi oddiy sarlavhali rasm.
+        logger.exception("AI rasm generatsiyasi muvaffaqiyatsiz - zaxira rasmga o'tiladi")
+        info_bytes = _try_infographic(search_text)
+        if info_bytes is not None:
+            return _add_logo_watermark(info_bytes)
+        return _add_logo_watermark(infographic.render_infographic(rubrika, []))
  
 
+
+
+def diagnose() -> dict:
+    """/diag uchun: matn va rasm modellari shu API kaliti bilan ochiqmi-yo'qmi
+    tekshiradi (rasm yaratmaydi - pul sarflamaydi)."""
+    result = {}
+    client = get_client()
+    for model in [TEXT_MODEL, *IMAGE_MODEL_CANDIDATES]:
+        try:
+            client.models.get(model=model)
+            result[model] = "ok"
+        except Exception as e:
+            result[model] = f"XATO: {e}"
+    try:
+        r = _generate_with_retry(TEXT_MODEL, contents="Faqat 'ok' deb javob ber.", max_retries=1)
+        result["text_test"] = (r.text or "").strip()[:50] or "bo'sh javob"
+    except Exception as e:
+        result["text_test"] = f"XATO: {e!r}"
+    return result

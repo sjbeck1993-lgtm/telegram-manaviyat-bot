@@ -1,0 +1,28 @@
+# Zaxira cron: cron-job.org to'xtab qolsa ham botni har ~5 daqiqada uyg'otib,
+# muddati kelgan postlarni joylatadi. Ishlashi uchun repo Settings → Secrets
+# and variables → Actions bo'limiga CRON_URL qo'shing:
+#   https://<render-manzil>.onrender.com/cron/<CRON_SECRET>
+# GitHub jadvali ba'zan 5-15 daqiqa kechikadi - shuning uchun bu asosiy emas,
+# zaxira vosita.
+name: keepalive
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Botni uyg'otish
+        env:
+          CRON_URL: ${{ secrets.CRON_URL }}
+        run: |
+          if [ -z "$CRON_URL" ]; then
+            echo "CRON_URL secret sozlanmagan - o'tkazib yuborildi"
+            exit 0
+          fi
+          # Render bepul serveri uyg'onishi ~1 daqiqa olishi mumkin
+          curl -fsS --retry 3 --retry-delay 10 --max-time 90 "$CRON_URL" -o /dev/null && echo "OK"

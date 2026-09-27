@@ -20,7 +20,12 @@ async def health():
 
 @app.on_event("startup")
 async def on_startup():
-    await db.get_pool()  # jadval mavjudligini tekshiradi/yaratadi
+    # Baza (Neon) vaqtincha javob bermasa ham server ishga tushsin va webhook
+    # o'rnatilsin - pool keyingi so'rovda qayta yaratiladi.
+    try:
+        await db.get_pool()  # jadval mavjudligini tekshiradi/yaratadi
+    except Exception:
+        logger.exception("Bazaga ulanib bo'lmadi (ishga tushishda) - keyinroq qayta uriniladi")
     if config.RENDER_EXTERNAL_URL:
         webhook_url = f"{config.RENDER_EXTERNAL_URL}/webhook/{config.WEBHOOK_SECRET}"
         try:
@@ -331,6 +336,28 @@ async def cron_check(secret: str):
     if secret != config.CRON_SECRET:
         raise HTTPException(status_code=403, detail="forbidden")
 
+    # cron-job.org javobni ~30 soniya kutadi, keyin "muvaffaqiyatsiz" deb
+    # hisoblaydi va ketma-ket xatolardan keyin vazifani O'ZI O'CHIRIB QO'YADI.
+    # Baza uyg'onishi va kanalga rasm yuborish shundan uzoq cho'zilishi mumkin,
+    # shuning uchun ishni fonda bajarib, darhol javob qaytaramiz.
+    asyncio.create_task(_run_cron())
+    return {"ok": True}
+
+
+_cron_lock = asyncio.Lock()
+
+
+async def _run_cron():
+    if _cron_lock.locked():
+        return  # oldingi tekshiruv hali tugamagan
+    async with _cron_lock:
+        try:
+            await _cron_check_impl()
+        except Exception:
+            logger.exception("Cron tekshiruvida xatolik")
+
+
+async def _cron_check_impl():
     due_posts = await db.get_due_posts()
     published = []
     for post in due_posts:
@@ -349,4 +376,60 @@ async def cron_check(secret: str):
             scheduled_triggered.append(entry["rubrika"])
             asyncio.create_task(_run_scheduled_post(entry))
 
-    return {"checked": len(due_posts), "published": published, "scheduled_triggered": scheduled_triggered}
+    logger.info(
+        "Cron: tekshirildi=%d, joylandi=%s, rejadagi=%s",
+        len(due_posts), published, scheduled_triggered,
+    )
+
+
+@app.get("/diag/{secret}")
+async def diag(secret: str):
+    """Bot ishlamay qolganda brauzerda ochib, qaysi qism buzilganini ko'rish
+    uchun: https://<render-manzil>/diag/<CRON_SECRET>"""
+    if secret != config.CRON_SECRET:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    report = {
+        "render_external_url": config.RENDER_EXTERNAL_URL or "BO'SH (webhook o'rnatilmaydi!)",
+        "admin_ids": config.ADMIN_IDS or "BO'SH (hech kim botdan foydalana olmaydi!)",
+        "channel": config.TELEGRAM_CHANNEL,
+        "webhook_secret_default": config.WEBHOOK_SECRET == "change-me",
+        "cron_secret_default": config.CRON_SECRET == "change-me-too",
+    }
+
+    try:
+        me = await telegram_service.get_me()
+        report["telegram_bot"] = me.get("result", {}).get("username") if me.get("ok") else me
+    except Exception as e:
+        report["telegram_bot"] = f"XATO: {e!r}"
+
+    try:
+        info = (await telegram_service.get_webhook_info()).get("result", {})
+        expected = f"{config.RENDER_EXTERNAL_URL}/webhook/{config.WEBHOOK_SECRET}"
+        report["webhook"] = {
+            "url_togri": info.get("url") == expected,
+            "pending_update_count": info.get("pending_update_count"),
+            "last_error_message": info.get("last_error_message"),
+        }
+    except Exception as e:
+        report["webhook"] = f"XATO: {e!r}"
+
+    try:
+        pool = await db.get_pool()
+        async with pool.acquire() as conn:
+            report["db_pending_posts"] = await conn.fetchval(
+                "SELECT count(*) FROM posts WHERE status='pending';"
+            )
+            last = await conn.fetchrow(
+                "SELECT id, status, created_at, published_at FROM posts ORDER BY id DESC LIMIT 1;"
+            )
+            report["db_last_post"] = dict(last) if last else None
+    except Exception as e:
+        report["db"] = f"XATO: {e!r}"
+
+    try:
+        report["gemini"] = await run_in_threadpool(gemini_service.diagnose)
+    except Exception as e:
+        report["gemini"] = f"XATO: {e!r}"
+
+    return report
