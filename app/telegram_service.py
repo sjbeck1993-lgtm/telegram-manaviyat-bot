@@ -80,3 +80,15 @@ async def set_webhook(url: str) -> dict:
         r = await c.post(f"{API_BASE}/setWebhook", json={"url": url, "allowed_updates": ["message", "callback_query"]})
         r.raise_for_status()
         return r.json()
+
+
+async def get_me() -> dict:
+    async with _client() as c:
+        r = await c.get(f"{API_BASE}/getMe")
+        return r.json()
+
+
+async def get_webhook_info() -> dict:
+    async with _client() as c:
+        r = await c.get(f"{API_BASE}/getWebhookInfo")
+        return r.json()
