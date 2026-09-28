@@ -87,6 +87,15 @@ def get_client() -> genai.Client:
 # kutib o'tirmasdan darhol qayta uramiz.
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 3
+# Google "503 high demand" / "429" deganda 3 soniyadan keyin qayta urish
+# foyda bermaydi - band bo'lish odatda 1-2 daqiqa davom etadi. Shunday
+# xatolarda urinishlar orasida kattaroq, oshib boradigan pauza qilamiz.
+OVERLOAD_DELAYS_SECONDS = [10, 30, 60]
+
+
+def _is_overload_error(e: Exception) -> bool:
+    text = str(e)
+    return any(s in text for s in ("503", "UNAVAILABLE", "high demand", "429", "overloaded"))
 # Post yozish so'rovi ~20 ming belgilik context bilan ketadi - 30 soniya
 # ba'zan yetmay, uchala urinish ham "timeout" bilan tugardi.
 CALL_TIMEOUT_SECONDS = 60
@@ -103,7 +112,10 @@ def _generate_with_retry(
 ):
     client = get_client()
     last_exc: Exception | None = None
-    for attempt in range(1, max_retries + 1):
+    attempt = 0
+    overload_count = 0
+    while True:
+        attempt += 1
         kwargs = {"model": model, "contents": contents}
         if config_obj is not None:
             kwargs["config"] = config_obj
@@ -114,18 +126,25 @@ def _generate_with_retry(
             last_exc = e
             if isinstance(e, concurrent.futures.TimeoutError):
                 logger.warning(
-                    "Gemini (%s) %d/%d-urinish %d soniyada javob bermadi (osilib qoldi) - "
+                    "Gemini (%s) %d-urinish %d soniyada javob bermadi (osilib qoldi) - "
                     "kutmasdan qayta uramiz",
-                    model, attempt, max_retries, timeout_seconds,
+                    model, attempt, timeout_seconds,
                 )
             else:
-                logger.warning(
-                    "Gemini (%s) %d/%d-urinishda muvaffaqiyatsiz: %s",
-                    model, attempt, max_retries, e,
-                )
-            if attempt < max_retries:
+                logger.warning("Gemini (%s) %d-urinishda muvaffaqiyatsiz: %s", model, attempt, e)
+
+            # Google band bo'lsa - oddiy urinishlar sonidan qat'i nazar,
+            # oshib boruvchi pauzalar bilan yana bir necha marta uramiz.
+            if _is_overload_error(e) and overload_count < len(OVERLOAD_DELAYS_SECONDS):
+                delay = OVERLOAD_DELAYS_SECONDS[overload_count]
+                overload_count += 1
+                logger.info("Gemini band - %d soniyadan keyin qayta uriniladi", delay)
+                time.sleep(delay)
+                continue
+            if attempt < max_retries and not _is_overload_error(e):
                 time.sleep(RETRY_DELAY_SECONDS)
-    raise last_exc
+                continue
+            raise last_exc
  
  
 POST_SCHEMA = {

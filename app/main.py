@@ -77,6 +77,23 @@ def _friendly_error_message(e: Exception) -> str:
             "Google tomonidagi muammo. Iltimos, bir necha daqiqadan so'ng "
             "g'oyangizni qayta yuboring."
         )
+    text = str(e)
+    if gemini_service._is_overload_error(e):
+        return (
+            "⚠️ Google'ning AI serverlari hozir juda band (503). Bir necha marta "
+            "kutib, qayta urinib ko'rdik. Bu vaqtinchalik - 10-15 daqiqadan so'ng "
+            "g'oyangizni qayta yuboring."
+        )
+    if "402" in text or "credits are depleted" in text:
+        return (
+            "⚠️ Google AI Studio hisobidagi mablag' tugagan (402). Hisobni to'ldiring: "
+            "https://aistudio.google.com/usage - shundan keyin bot yana ishlaydi."
+        )
+    if "exceeded the quota" in text:
+        return (
+            "⚠️ Neon bazasining bepul oylik limiti tugagan. console.neon.tech'da yangi "
+            "loyiha ochib, Render'dagi DATABASE_URL'ni almashtiring (DEPLOY.md, 6-bo'lim)."
+        )
     return (
         f"⚠️ Xatolik yuz berdi: {e or type(e).__name__}. "
         f"Iltimos, birozdan so'ng qayta urinib ko'ring."
@@ -175,6 +192,10 @@ async def _publish_post(post, note_prefix: str) -> bool:
         return False
 
 
+SCHEDULED_POST_ATTEMPTS = 3
+SCHEDULED_POST_RETRY_SECONDS = 10 * 60
+
+
 async def _run_scheduled_post(entry: dict):
     """Rejadagi vaqti kelgan rubrika uchun avtomatik g'oya tanlab, oddiy
     (admin qo'lda yozgandagi bilan bir xil) pipeline orqali post tayyorlaydi -
@@ -184,18 +205,30 @@ async def _run_scheduled_post(entry: dict):
     idea_text = scheduler.pick_idea(entry, recent)
     created_by = config.ADMIN_IDS[0] if config.ADMIN_IDS else 0
     logger.info("Rejadagi post ishga tushdi: rubrika=%s, g'oya=%s", entry["rubrika"], idea_text)
-    try:
-        await _generate_and_send_preview(idea_text, created_by)
-    except Exception as e:
-        logger.exception("Rejadagi post yaratishda xatolik (%s)", entry["rubrika"])
-        error_text = _friendly_error_message(e)
-        for admin_id in config.ADMIN_IDS:
-            try:
-                await telegram_service.send_message(
-                    admin_id, f"⚠️ Rejadagi '{entry['rubrika']}' posti yaratilmadi: {error_text}"
-                )
-            except Exception:
-                pass
+    # Google vaqtincha band bo'lsa (503), rejadagi post yo'qolib ketmasin:
+    # butun jarayonni bir necha daqiqadan keyin qayta boshlaymiz va adminni
+    # faqat oxirgi urinish ham muvaffaqiyatsiz bo'lgandagina bezovta qilamiz.
+    last_error: Exception = RuntimeError("noma'lum xato")
+    for attempt in range(1, SCHEDULED_POST_ATTEMPTS + 1):
+        try:
+            await _generate_and_send_preview(idea_text, created_by)
+            return
+        except Exception as e:
+            last_error = e
+            logger.exception(
+                "Rejadagi post yaratishda xatolik (%s), %d/%d-urinish",
+                entry["rubrika"], attempt, SCHEDULED_POST_ATTEMPTS,
+            )
+            if attempt < SCHEDULED_POST_ATTEMPTS:
+                await asyncio.sleep(SCHEDULED_POST_RETRY_SECONDS)
+    error_text = _friendly_error_message(last_error)
+    for admin_id in config.ADMIN_IDS:
+        try:
+            await telegram_service.send_message(
+                admin_id, f"⚠️ Rejadagi '{entry['rubrika']}' posti yaratilmadi: {error_text}"
+            )
+        except Exception:
+            pass
 
 
 @app.post("/webhook/{secret}")
