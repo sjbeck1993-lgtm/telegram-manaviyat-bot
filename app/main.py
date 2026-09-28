@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import logging
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, HTTPException
 from starlette.concurrency import run_in_threadpool
@@ -97,6 +98,7 @@ async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate
         created_by=created_by,
         delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
     )
+    _invalidate_due_cache()
 
     caption = _safe_caption(f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}")
     message_ids = {}
@@ -133,6 +135,7 @@ async def _regenerate_and_update(post_id: int):
         image_bytes=image_bytes,
         delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
     )
+    _invalidate_due_cache()
 
     caption = _safe_caption(f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}")
     message_ids = post["admin_message_ids"] or {}
@@ -208,7 +211,14 @@ async def webhook(secret: str, request: Request):
     # qayta ishlanadi - aks holda bitta g'oyadan bir nechta post yaratilaveradi.
     update_id = update.get("update_id")
     if update_id is not None:
-        is_new = await db.try_mark_update_processed(update_id)
+        try:
+            is_new = await db.try_mark_update_processed(update_id)
+        except Exception:
+            # Baza ishlamasa ham Telegram'ga 500 qaytarmaymiz (aks holda u bir
+            # xil update'ni qayta-qayta yuboraveradi) - foydalanuvchi keyingi
+            # bosqichda tushunarli xato xabarini oladi.
+            logger.exception("update_id'ni bazaga yozib bo'lmadi")
+            is_new = True
         if not is_new:
             logger.info("Takroriy update e'tiborsiz qoldirildi: %s", update_id)
             return {"ok": True}
@@ -346,6 +356,24 @@ async def cron_check(secret: str):
 
 _cron_lock = asyncio.Lock()
 
+# Neon bepul tarifi "ishlash soatlari" bilan cheklangan va baza faqat 5 daqiqa
+# so'rov kelmasa uxlaydi. Cron har 5 daqiqada bazaga murojaat qilsa, Neon hech
+# qachon uxlamaydi va oylik limit tugab qoladi. Shuning uchun eng yaqin post
+# vaqtini xotirada saqlaymiz va bazaga faqat kerak bo'lganda murojaat qilamiz.
+_due_cache = {"known": False, "next_publish_at": None}
+_scheduled_today: set = set()  # (sana, rubrika) - bugun ishga tushganlar
+
+
+def _invalidate_due_cache():
+    _due_cache["known"] = False
+
+
+def _needs_due_check(now: datetime) -> bool:
+    if not _due_cache["known"]:
+        return True
+    next_at = _due_cache["next_publish_at"]
+    return next_at is not None and next_at <= now
+
 
 async def _run_cron():
     if _cron_lock.locked():
@@ -358,11 +386,15 @@ async def _run_cron():
 
 
 async def _cron_check_impl():
-    due_posts = await db.get_due_posts()
+    due_posts = []
     published = []
-    for post in due_posts:
-        if await _publish_post(post, "✅ <b>Avtomatik joylandi</b>"):
-            published.append(post["id"])
+    if _needs_due_check(datetime.now(timezone.utc)):
+        due_posts = await db.get_due_posts()
+        for post in due_posts:
+            if await _publish_post(post, "✅ <b>Avtomatik joylandi</b>"):
+                published.append(post["id"])
+        _due_cache["next_publish_at"] = await db.get_next_publish_at()
+        _due_cache["known"] = True
 
     # Kunlik reja bo'yicha avtomatik post yaratish vaqti kelgan-kelmaganini
     # tekshiramiz (qarang: scheduler.py). Har bir rubrika kuniga faqat bir
@@ -370,8 +402,13 @@ async def _cron_check_impl():
     # cron har 15 daqiqada qayta-qayta chaqirilsa ham, takroriy ishga
     # tushib ketmaydi.
     scheduled_triggered = []
+    today = scheduler.now_tashkent().date()
     for entry in scheduler.get_due_schedule_entries():
-        is_new = await db.try_mark_schedule_run(entry["rubrika"], scheduler.now_tashkent().date())
+        key = (today, entry["rubrika"])
+        if key in _scheduled_today:
+            continue
+        is_new = await db.try_mark_schedule_run(entry["rubrika"], today)
+        _scheduled_today.add(key)
         if is_new:
             scheduled_triggered.append(entry["rubrika"])
             asyncio.create_task(_run_scheduled_post(entry))

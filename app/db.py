@@ -135,6 +135,11 @@ async def _init_schema(pool: asyncpg.Pool):
             );
             """
         )
+        # Joylangan/bekor qilingan postlarning rasmi endi kerak emas - Neon
+        # bepul tarifidagi 0.5 GB joyni tejash uchun o'chiramiz.
+        await conn.execute(
+            "UPDATE posts SET image_bytes=NULL WHERE status<>'pending' AND image_bytes IS NOT NULL;"
+        )
 
 
 @_retry_on_disconnect
@@ -212,7 +217,10 @@ async def get_post(post_id: int):
 async def set_status(post_id: int, status: str):
     pool = await get_pool()
     async with pool.acquire() as conn:
-        await conn.execute("UPDATE posts SET status=$2 WHERE id=$1;", post_id, status)
+        await conn.execute(
+            "UPDATE posts SET status=$2, image_bytes=CASE WHEN $2='pending' THEN image_bytes END WHERE id=$1;",
+            post_id, status,
+        )
 
 
 @_retry_on_disconnect
@@ -220,7 +228,8 @@ async def mark_published(post_id: int):
     pool = await get_pool()
     async with pool.acquire() as conn:
         await conn.execute(
-            "UPDATE posts SET status='published', published_at=now() WHERE id=$1;", post_id
+            "UPDATE posts SET status='published', published_at=now(), image_bytes=NULL WHERE id=$1;",
+            post_id,
         )
 
 
@@ -262,3 +271,11 @@ async def get_due_posts():
         return await conn.fetch(
             "SELECT * FROM posts WHERE status='pending' AND publish_at <= now();"
         )
+
+
+@_retry_on_disconnect
+async def get_next_publish_at():
+    """Eng yaqin 'pending' postning joylanish vaqti (yoki None)."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetchval("SELECT min(publish_at) FROM posts WHERE status='pending';")

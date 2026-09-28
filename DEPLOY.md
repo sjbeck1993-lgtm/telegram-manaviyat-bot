@@ -58,3 +58,10 @@ ko'rsatadi - "XATO" yozilgan joy muammo qayerdaligini bildiradi.
 
 Neon connection string'dagi `channel_binding=require` qismini kod o'zi olib tashlaydi
 (asyncpg uni tushunmaydi) - satrni o'zgartirmasdan qo'yavering.
+
+## 6. Neon limiti tugasa
+`/diag` da `exceeded the quota` chiqsa, Neon bepul oylik limiti tugagan. Limit har oyning
+boshida yangilanadi. Kutmaslik uchun console.neon.tech'da yangi Project yarating, yangi
+connection string'ni Render'dagi `DATABASE_URL` ga qo'ying - jadvallar o'zi yaratiladi.
+Kod bazaga faqat kerak bo'lganda murojaat qiladi va joylangan postlarning rasmlarini
+o'chiradi, shuning uchun limit endi tez tugamasligi kerak.
