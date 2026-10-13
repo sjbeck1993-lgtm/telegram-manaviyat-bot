@@ -100,11 +100,33 @@ def _friendly_error_message(e: Exception) -> str:
     )
 
 
-async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate_note: str = ""):
-    data = await run_in_threadpool(gemini_service.generate_post, idea_text, regenerate_note)
-    image_bytes = await run_in_threadpool(
-        gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
+async def _recent_posts_safe() -> list:
+    """Oxirgi postlar - takrorlanmaslik uchun. Baza xato bersa ham post
+    yaratish to'xtamasin (shunchaki tarixsiz davom etiladi)."""
+    try:
+        return await db.get_recent_posts(limit=40)
+    except Exception:
+        logger.exception("Oxirgi postlarni o'qib bo'lmadi - takrorlanish tekshiruvisiz davom etiladi")
+        return []
+
+
+async def _make_post_content(idea_text: str, regenerate_note: str, rubrika_hint: "str | None",
+                             recent: list) -> tuple:
+    data = await run_in_threadpool(
+        gemini_service.generate_post, idea_text, regenerate_note, rubrika_hint, recent
     )
+    used_images = {p["image_ref"] for p in recent if p.get("image_ref")}
+    image_bytes, image_ref = await run_in_threadpool(
+        gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"],
+        data.get("source_page"), used_images,
+    )
+    return data, image_bytes, image_ref
+
+
+async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate_note: str = "",
+                                     rubrika_hint: "str | None" = None):
+    recent = await _recent_posts_safe()
+    data, image_bytes, image_ref = await _make_post_content(idea_text, regenerate_note, rubrika_hint, recent)
 
     post_id = await db.create_post(
         idea_text=idea_text,
@@ -114,6 +136,8 @@ async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate
         image_bytes=image_bytes,
         created_by=created_by,
         delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
+        source_ref=data.get("source_ref"),
+        image_ref=image_ref,
     )
     _invalidate_due_cache()
 
@@ -139,10 +163,12 @@ async def _regenerate_and_update(post_id: int):
         "MUHIM: bu qayta yaratish so'rovi. Oldingi variantdan sezilarli farq qiladigan, "
         "yangi burchakdan yozilgan variant tayyorla (mavzuni takrorlama, faqat ifodani o'zgartir)."
     )
-    data = await run_in_threadpool(gemini_service.generate_post, post["idea_text"], regenerate_note)
-    image_bytes = await run_in_threadpool(
-        gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"]
-    )
+    # Qayta yaratishda joriy variant ham "ishlatilgan" hisoblanadi - shunda
+    # boshqa sahifa/iqtibos va boshqa rasm tanlanadi.
+    recent = await _recent_posts_safe()
+    scheduled_rubrikas = {e["rubrika"] for e in scheduler.SCHEDULE}
+    hint = post["rubrika"] if post["rubrika"] in scheduled_rubrikas else None
+    data, image_bytes, image_ref = await _make_post_content(post["idea_text"], regenerate_note, hint, recent)
 
     await db.update_post_content(
         post_id=post_id,
@@ -151,6 +177,8 @@ async def _regenerate_and_update(post_id: int):
         image_prompt=data["image_prompt"],
         image_bytes=image_bytes,
         delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
+        source_ref=data.get("source_ref"),
+        image_ref=image_ref,
     )
     _invalidate_due_cache()
 
@@ -211,7 +239,7 @@ async def _run_scheduled_post(entry: dict):
     last_error: Exception = RuntimeError("noma'lum xato")
     for attempt in range(1, SCHEDULED_POST_ATTEMPTS + 1):
         try:
-            await _generate_and_send_preview(idea_text, created_by)
+            await _generate_and_send_preview(idea_text, created_by, rubrika_hint=entry["rubrika"])
             return
         except Exception as e:
             last_error = e
