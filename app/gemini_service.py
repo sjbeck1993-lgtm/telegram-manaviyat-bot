@@ -18,7 +18,8 @@ except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa 
  
 from . import config, infographic, scheduler
 from .context_loader import (
-    RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_history_source, pick_quote_source,
+    RUBRIKALAR_JADVALI, USLUB_QOIDALARI, history_photo_context, pick_history_photo,
+    pick_history_source, pick_quote_source,
     pick_random_file_source, pick_relevant_context, pick_relevant_image, pick_topic_image,
 )
  
@@ -420,6 +421,32 @@ def _detect_rubrika(idea_text: str) -> "str | None":
     return None
 
 
+HISTORY_RUBRIKA = "Yangiqo'rg'on tarixidan"
+
+PHOTO_POST_INSTRUCTION = """
+SURATLI POST (MUHIM): ushbu so'rovga Yangiqo'rg'onnoma kitobidan olingan HAQIQIY SURAT
+biriktirilgan va post aynan shu surat bilan kanalga chiqadi. Suratga diqqat bilan qara:
+- Post AYNAN suratda ko'rinayotgan narsa haqida bo'lsin (tog', qadimiy tepalik, buloq,
+  ariq, qazishma, sopol idish, qabr toshi, xarita va h.k.). Suratda yo'q narsani
+  suratdagidek tasvirlama.
+- Faktlarni FAQAT yuqoridagi CONTEXT (kitob sahifalari) dan ol. Suratdagi joy yoki
+  buyumning aniq nomi kitobda yoki surat izohida tasdiqlanmasa, aniq nom berma - masalan
+  "tumanimizdagi qadimiy tepaliklardan biri" kabi umumiy, lekin to'g'ri yoz.
+- Suratdagi odamlarni nomlama va ular haqida taxmin qilma.
+- Rubrika: "Yangiqo'rg'on tarixidan".
+- image_prompt maydoniga suratning qisqa inglizcha tavsifini yoz (rasm generatsiya qilinmaydi).
+"""
+
+
+def _wants_book_photo(idea_text: str, rubrika_hint: "str | None") -> bool:
+    """Rejadagi tarix posti yoki admin "kitobdan rasmli post" so'rasa - surat
+    asosida post yoziladi."""
+    if rubrika_hint == HISTORY_RUBRIKA:
+        return True
+    t = idea_text.lower()
+    return ("rasm" in t or "surat" in t) and ("kitob" in t or "tarix" in t)
+
+
 def _pick_context(idea_text: str, rubrika_hint: "str | None", used_refs: set) -> tuple:
     """(context_block, source_ref, source_page) qaytaradi. Rejadagi va umumiy
     g'oyalarda har safar hali ishlatilmagan manba olinadi; aniq mavzuli
@@ -458,14 +485,25 @@ def _recent_block(recent_posts: list) -> str:
 
 
 def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str | None" = None,
-                  recent_posts: "list | None" = None) -> dict:
+                  recent_posts: "list | None" = None, used_image_refs: "set | None" = None) -> dict:
     """To'liq konveyer: 1) takrorlanmaydigan manba tanlash, 2) internet qidiruvi,
     3) yozish, 4) sifat nazorati, 5) oldingi postlarga o'xshashlik tekshiruvi
     (kerak bo'lsa avtomatik qayta yozish)."""
     recent_posts = recent_posts or []
     used_refs = {p["source_ref"] for p in recent_posts if p.get("source_ref")}
-    context_block, source_ref, source_page = _pick_context(idea_text, rubrika_hint, used_refs)
-    extra_facts = _search_extra_facts(idea_text)
+    photo = None
+    if _wants_book_photo(idea_text, rubrika_hint):
+        photo = pick_history_photo(used_image_refs or set())
+        if photo is None:
+            logger.info("Tarixiy kitob suratlari yaqinda ishlatib bo'lingan - matnli post yoziladi")
+    if photo is not None:
+        context_block = history_photo_context(photo[1])
+        source_ref, source_page = f"photo:{photo[1]}", None
+        extra_facts = ""
+        rubrika_hint = HISTORY_RUBRIKA
+    else:
+        context_block, source_ref, source_page = _pick_context(idea_text, rubrika_hint, used_refs)
+        extra_facts = _search_extra_facts(idea_text)
     hint_for_block = rubrika_hint or _detect_rubrika(idea_text)
     recent_block = (
         _recent_block(recent_posts)
@@ -481,9 +519,15 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
     data: dict = {}
     for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
         prompt = _build_prompt(idea_text, context_block, extra_facts, note, recent_block)
+        contents = prompt
+        if photo is not None:
+            contents = [
+                types.Part.from_bytes(data=photo[0], mime_type="image/jpeg"),
+                prompt + PHOTO_POST_INSTRUCTION,
+            ]
         response = _generate_with_retry(
             TEXT_MODEL,
-            contents=prompt,
+            contents=contents,
             config_obj=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=POST_SCHEMA,
@@ -503,7 +547,10 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
             continue
 
         same_rubrika = [p for p in recent_posts if p.get("rubrika") == data.get("rubrika")]
-        if data.get("rubrika") in _TOPIC_RUBRIKAS:
+        # Suratli postda yangilikni suratning o'zi kafolatlaydi (yaqinda ishlatilgan
+        # suratlar qayta olinmaydi); ikki xil tepalik surati bir xil #QadimiyTepa
+        # hashtagini olishi mumkin - shuning uchun hashtag tekshiruvi bu yerda yo'q.
+        if data.get("rubrika") in _TOPIC_RUBRIKAS and photo is None:
             repeated_topic = next(
                 (p for p in same_rubrika if _topic_tags(p.get("post_text")) & _topic_tags(data["post_text"])),
                 None,
@@ -548,6 +595,9 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
 
     data["source_ref"] = source_ref
     data["source_page"] = source_page
+    if photo is not None:
+        data["rubrika"] = HISTORY_RUBRIKA
+        data["photo_bytes"], data["photo_ref"] = photo
 
     # Sifat nazoratidan o'tgan "toza" matnga endi doim bir xil, ishonchli kanal
     # havolasini qo'shamiz - buni AI'ga yozdirmaymiz, chunki u har safar boshqacha
@@ -804,11 +854,8 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str,
             logger.info("'%s' rubrikasi uchun internetdan rasm topildi: %s", rubrika, query)
             return _add_logo_watermark(web_photo), None
 
-        info_bytes = _try_infographic(search_text)
-        if info_bytes is not None:
-            logger.info("'%s' rubrikasi uchun infografika chizildi (rasm topilmadi)", rubrika)
-            return _add_logo_watermark(info_bytes), None
-
+        # Infografika (yashil fonda matn) bu yerda ataylab ishlatilmaydi - u
+        # faqat AI rasm ham ishlamay qolgandagi oxirgi zaxira.
         logger.info("'%s' rubrikasi uchun hech qanday manba topilmadi - AI orqali generatsiya qilinadi", rubrika)
     try:
         return _add_logo_watermark(generate_image(image_prompt)), None
