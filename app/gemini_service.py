@@ -18,8 +18,8 @@ except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa 
  
 from . import config, infographic, scheduler
 from .context_loader import (
-    RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_history_source, pick_page_image, pick_quote_source,
-    pick_random_file_source, pick_relevant_context, pick_relevant_image,
+    RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_history_source, pick_quote_source,
+    pick_random_file_source, pick_relevant_context, pick_relevant_image, pick_topic_image,
 )
  
 _KUN_NOMLARI = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
@@ -161,7 +161,10 @@ POST_SCHEMA = {
         "post_text": {"type": "string"},
         "image_prompt": {
             "type": "string",
-            "description": "Ingliz tilida, rasm generatsiya modeli uchun qisqa vizual tavsif. Rasmda hech qanday matn/harf bo'lmasin.",
+            "description": "Ingliz tilida, rasm generatsiya modeli uchun qisqa vizual tavsif. Rasm "
+                           "AYNAN post mavzusini (qaysi joy, narsa, hunar, voqea) ko'rsatsin; joy bo'lsa - "
+                           "Farg'ona vodiysi, O'zbekiston manzarasi va me'morchiligi. Aniq odam portreti "
+                           "yoki yuzi yaqin plandagi shaxs bo'lmasin. Rasmda hech qanday matn/harf bo'lmasin.",
         },
     },
     "required": ["rubrika", "post_text", "image_prompt"],
@@ -341,6 +344,50 @@ def _quote_keys(text: str) -> set:
     return keys
 
 
+# Mavzuni bildirmaydigan, deyarli har postda bo'ladigan hashtaglar.
+_GENERIC_TAGS = {
+    "yangiqorgon", "yangiqo'rg'on", "tarix", "tarixi", "iqtibos", "bilasizmi", "viktorina",
+    "manaviyat", "ma'naviyat", "marifat", "ma'rifat", "namangan", "uzbekistan", "ozbekiston",
+    "fakt", "qiziqarli", "tong", "tun", "xayrlitong", "xayrlitun", "rmmm", "yangiqorgontumani",
+}
+# Mavzu (hashtag) takrorlanishi tekshiriladigan rubrikalar - bu yerda bir xil
+# qishloq/voqea haqida qayta yozish takror hisoblanadi.
+_TOPIC_RUBRIKAS = {"Yangiqo'rg'on tarixidan", "Bilasizmi"}
+
+
+def _topic_tags(text: str) -> set:
+    return {t.lower() for t in re.findall(r"#([\w'ʻ’]+)", text or "")} - _GENERIC_TAGS
+
+
+def _post_topic_words(text: str) -> set:
+    """Post mavzusini bildiruvchi so'zlar: mavzuli hashtaglar + sarlavhadagi
+    atoqli otlar (bosh harf bilan yozilgan, umumiy bo'lmagan so'zlar)."""
+    words = set(_topic_tags(text))
+    title = re.sub(r"<[^>]+>", "", text or "").strip().split("\n", 1)[0]
+    for w in re.findall(r"[\w'ʻ’]+", title)[1:]:
+        if w[:1].isupper() and len(w) > 3 and w.lower() not in _GENERIC_TAGS and not w.lower().startswith("yangiqo"):
+            words.add(w.lower())
+    return words
+
+
+def _first_line(text: str) -> str:
+    plain = re.sub(r"<[^>]+>", "", text or "").strip()
+    return re.sub(r"\s+", " ", plain.split("\n", 1)[0])[:120]
+
+
+def _same_rubrika_block(recent_posts: list, rubrika: "str | None") -> str:
+    if not rubrika:
+        return ""
+    same = [p for p in recent_posts if p.get("rubrika") == rubrika][:30]
+    if not same:
+        return ""
+    lines = "\n".join(f"- {_first_line(p.get('post_text'))}" for p in same)
+    return (
+        f"\n\"{rubrika}\" RUBRIKASIDA OLDIN YORITILGAN MAVZULAR (shu qishloq/shaxs/voqea/fakt "
+        f"haqida QAYTA yozma - manbada ular tilga olinsa ham, BOSHQA mavzuni tanla):\n{lines}\n"
+    )
+
+
 def _used_quotes_block(recent_posts: list) -> str:
     quotes = []
     for p in recent_posts:
@@ -419,7 +466,12 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
     used_refs = {p["source_ref"] for p in recent_posts if p.get("source_ref")}
     context_block, source_ref, source_page = _pick_context(idea_text, rubrika_hint, used_refs)
     extra_facts = _search_extra_facts(idea_text)
-    recent_block = _recent_block(recent_posts) + _used_quotes_block(recent_posts)
+    hint_for_block = rubrika_hint or _detect_rubrika(idea_text)
+    recent_block = (
+        _recent_block(recent_posts)
+        + _same_rubrika_block(recent_posts, hint_for_block)
+        + _used_quotes_block(recent_posts)
+    )
     used_quote_keys = set().union(*(_quote_keys(p.get("post_text") or "") for p in recent_posts))
     # Matn o'xshashligi faqat yaqin postlar bilan solishtiriladi; ishlatilgan
     # manba va iqtiboslar esa uzoqroq tarix (bir necha oy) bo'yicha tekshiriladi.
@@ -450,7 +502,26 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
             )
             continue
 
-        similar = max(similarity_posts, key=lambda p: _similarity(data["post_text"], p.get("post_text") or ""),
+        same_rubrika = [p for p in recent_posts if p.get("rubrika") == data.get("rubrika")]
+        if data.get("rubrika") in _TOPIC_RUBRIKAS:
+            repeated_topic = next(
+                (p for p in same_rubrika if _topic_tags(p.get("post_text")) & _topic_tags(data["post_text"])),
+                None,
+            )
+            if repeated_topic is not None:
+                tags = ", ".join("#" + t for t in _topic_tags(data["post_text"]) & _topic_tags(repeated_topic["post_text"]))
+                if attempt == MAX_GENERATION_ATTEMPTS:
+                    raise RuntimeError(f"AI kanalda allaqachon yoritilgan mavzuni ({tags}) qayta tanlayverdi")
+                logger.info("Mavzu takrorlandi (%s) - qayta yoziladi", tags)
+                note = (
+                    f"MUHIM: {tags} mavzusi bu rubrikada ALLAQACHON yoritilgan "
+                    f"(\"{_first_line(repeated_topic['post_text'])}\"). Manbadagi BOSHQA "
+                    f"qishloq, shaxs yoki voqeani tanlab, butunlay yangi mavzuda yoz."
+                )
+                continue
+
+        compare_with = similarity_posts + [p for p in same_rubrika if p not in similarity_posts]
+        similar = max(compare_with, key=lambda p: _similarity(data["post_text"], p.get("post_text") or ""),
                       default=None)
         score = _similarity(data["post_text"], similar.get("post_text") or "") if similar else 0.0
         if score > MAX_SIMILARITY and attempt < MAX_GENERATION_ATTEMPTS:
@@ -718,7 +789,9 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str,
     Yaqinda ishlatilgan rasmlar qayta tanlanmaydi (used_image_refs)."""
     used = used_image_refs or set()
     if rubrika in REAL_PHOTO_RUBRIKALAR:
-        real = pick_page_image(source_page, used) if source_page else None
+        # Kitobdagi surat faqat post MAVZUSI (hashtag yoki sarlavhadagi atoqli
+        # ot, masalan "Nanay") surat turgan sahifada tilga olingan bo'lsa olinadi.
+        real = pick_topic_image(_post_topic_words(search_text), source_page, used)
         if real is None:
             real = pick_relevant_image(search_text, used)
         if real is not None:

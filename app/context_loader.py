@@ -233,22 +233,50 @@ def _image_page(path: Path) -> "int | None":
     return int(m.group(1)) if m else None
 
 
-def pick_page_image(page: int, used_image_refs: "set[str] | None" = None) -> "tuple[bytes, str] | None":
-    """Post Yangiqo'rg'onnoma'ning qaysi sahifasi asosida yozilgan bo'lsa, AYNAN
-    o'sha sahifadagi (bo'lmasa keyingi sahifadagi) rasmni oladi - shunda rasm
-    post mazmuniga haqiqatan mos bo'ladi. Yaqinda ishlatilgan rasm qayta
-    olinmaydi."""
+def _norm_latin(text: str) -> str:
+    """Kirill/lotin matnni solishtirish uchun bir xil ko'rinishga keltiradi
+    (apostrof turlari olib tashlanadi: "Yangiqoʻrgʻon" == "yangiqorgon")."""
+    return re.sub(r"[ʻʼ’`']", "", _cyrillic_to_latin_approx(text))
+
+
+def pick_topic_image(topic_words: "set[str]", preferred_page: "int | None" = None,
+                     used_image_refs: "set[str] | None" = None) -> "tuple[bytes, str] | None":
+    """Kitobdagi suratlar orasidan post MAVZUSIGA mosini tanlaydi: surat
+    turgan sahifaning matnida (izohida) post mavzusi (masalan "Xandon")
+    tilga olingan bo'lishi shart. Mos surat yo'q bo'lsa - None: kitobdan
+    tasodifiy, mavzuga aloqasiz surat qo'yilmaydi.
+
+    MUHIM: hozircha 82 ta suratli sahifadan faqat bittasida (9-sahifa) matn
+    bor - qolgan suratlarning izohi PDF'dan chiqmagan. Shuning uchun ular
+    manifest.txt'ga tavsif yozilmaguncha (pick_relevant_image) tanlanmaydi."""
     used = used_image_refs or set()
-    images = list_context_images()
-    for target in (page, page + 1):
-        options = [p for p in images if _image_page(p) == target and p.name not in used]
-        if options:
-            chosen = random.choice(options)
-            try:
-                return chosen.read_bytes(), chosen.name
-            except Exception:
-                continue
-    return None
+    stems = {_norm_latin(w)[:6] for w in topic_words if len(_norm_latin(w)) >= 5}
+    if not stems:
+        return None
+    pages = _yangiqorgonnoma_pages()
+    best = None
+    for path in list_context_images():
+        if path.name in used:
+            continue
+        page = _image_page(path)
+        page_text = _norm_latin(pages.get(page, "")) if page is not None else ""
+        if not page_text:
+            continue
+        score = sum(page_text.count(stem) for stem in stems)
+        if score < MIN_TOPIC_MENTIONS:
+            continue
+        rank = (page in (preferred_page, (preferred_page or 0) + 1), score)
+        if best is None or rank > best[0]:
+            best = (rank, path)
+    if best is None:
+        return None
+    try:
+        return best[1].read_bytes(), best[1].name
+    except Exception:
+        return None
+
+
+MIN_TOPIC_MENTIONS = 1
 
 
 def pick_relevant_image(idea_text: str, used_image_refs: "set[str] | None" = None) -> "tuple[bytes, str] | None":
@@ -320,12 +348,7 @@ def pick_history_source(used_refs: "set[str]", max_chars: int = 6000) -> "tuple[
     if not good:
         return None
     fresh = [n for n in good if f"yangiqorgonnoma:{n}" not in used_refs] or good
-    # Kitobdagi haqiqiy surati bor sahifalarga ustunlik beramiz (3 tadan 2 holatda) -
-    # shunda post rasmi aynan shu sahifadagi mavzuga oid haqiqiy surat bo'ladi.
-    image_pages = {_image_page(p) for p in list_context_images()}
-    with_images = [n for n in fresh if n in image_pages or (n + 1) in image_pages]
-    pool = with_images if with_images and random.random() < 2 / 3 else fresh
-    page = random.choice(pool)
+    page = random.choice(fresh)
     text = pages[page]
     if len(text) < max_chars // 2 and (page + 1) in pages:
         text += "\n" + pages[page + 1]
