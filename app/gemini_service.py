@@ -18,8 +18,8 @@ except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa 
  
 from . import config, infographic, scheduler
 from .context_loader import (
-    RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_history_source, pick_page_image, pick_quote_source,
-    pick_random_file_source, pick_relevant_context, pick_relevant_image,
+    RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_history_source, pick_quote_source,
+    pick_random_file_source, pick_relevant_context, pick_relevant_image, pick_topic_image,
 )
  
 _KUN_NOMLARI = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
@@ -161,7 +161,10 @@ POST_SCHEMA = {
         "post_text": {"type": "string"},
         "image_prompt": {
             "type": "string",
-            "description": "Ingliz tilida, rasm generatsiya modeli uchun qisqa vizual tavsif. Rasmda hech qanday matn/harf bo'lmasin.",
+            "description": "Ingliz tilida, rasm generatsiya modeli uchun qisqa vizual tavsif. Rasm "
+                           "AYNAN post mavzusini (qaysi joy, narsa, hunar, voqea) ko'rsatsin; joy bo'lsa - "
+                           "Farg'ona vodiysi, O'zbekiston manzarasi va me'morchiligi. Aniq odam portreti "
+                           "yoki yuzi yaqin plandagi shaxs bo'lmasin. Rasmda hech qanday matn/harf bo'lmasin.",
         },
     },
     "required": ["rubrika", "post_text", "image_prompt"],
@@ -354,6 +357,17 @@ _TOPIC_RUBRIKAS = {"Yangiqo'rg'on tarixidan", "Bilasizmi"}
 
 def _topic_tags(text: str) -> set:
     return {t.lower() for t in re.findall(r"#([\w'ʻ’]+)", text or "")} - _GENERIC_TAGS
+
+
+def _post_topic_words(text: str) -> set:
+    """Post mavzusini bildiruvchi so'zlar: mavzuli hashtaglar + sarlavhadagi
+    atoqli otlar (bosh harf bilan yozilgan, umumiy bo'lmagan so'zlar)."""
+    words = set(_topic_tags(text))
+    title = re.sub(r"<[^>]+>", "", text or "").strip().split("\n", 1)[0]
+    for w in re.findall(r"[\w'ʻ’]+", title)[1:]:
+        if w[:1].isupper() and len(w) > 3 and w.lower() not in _GENERIC_TAGS and not w.lower().startswith("yangiqo"):
+            words.add(w.lower())
+    return words
 
 
 def _first_line(text: str) -> str:
@@ -775,7 +789,9 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str,
     Yaqinda ishlatilgan rasmlar qayta tanlanmaydi (used_image_refs)."""
     used = used_image_refs or set()
     if rubrika in REAL_PHOTO_RUBRIKALAR:
-        real = pick_page_image(source_page, used) if source_page else None
+        # Kitobdagi surat faqat post MAVZUSI (hashtag yoki sarlavhadagi atoqli
+        # ot, masalan "Nanay") surat turgan sahifada tilga olingan bo'lsa olinadi.
+        real = pick_topic_image(_post_topic_words(search_text), source_page, used)
         if real is None:
             real = pick_relevant_image(search_text, used)
         if real is not None:
