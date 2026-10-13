@@ -294,7 +294,10 @@ aniq nima tuzatish kerakligini yoz."""
         return {"approved": True, "feedback": ""}
  
  
-MAX_QC_ATTEMPTS = 2  # 1-yozish + kerak bo'lsa 1-qayta yozish (sifat nazorati rad etsa)
+# 1-yozish + kerak bo'lsa qayta yozishlar (takroriy iqtibos, o'xshashlik yoki
+# sifat nazorati rad etsa)
+MAX_GENERATION_ATTEMPTS = 3
+SIMILARITY_WINDOW = 60  # matn o'xshashligi shuncha oxirgi post bilan solishtiriladi
 
 # Yangi post oxirgi postlardan biriga shu darajadan ko'p o'xshasa (so'zlar
 # to'plami bo'yicha), u "takror" deb hisoblanadi va qayta yoziladi.
@@ -320,6 +323,38 @@ def _similarity(a: str, b: str) -> float:
     if not wa or not wb:
         return 0.0
     return len(wa & wb) / len(wa | wb)
+
+
+# Iqtibos kabi qo'shtirnoq ichidagi gaplar. Iqtibos bir xil bo'lsa, atrofidagi
+# matn boshqacha yozilgan bo'lsa ham post TAKROR hisoblanadi (masalan Avloniyning
+# "Tarbiya biz uchun yo hayot - yo mamot..." so'zlari bir hafta ichida ikki marta
+# chiqqan, so'zlar o'xshashligi esa atigi 22% edi).
+_QUOTE_RE = re.compile(r"[“«„\"]([^”»“\"]{25,})[”»“\"]")
+
+
+def _quote_keys(text: str) -> set:
+    keys = set()
+    for q in _QUOTE_RE.findall(re.sub(r"<[^>]+>", "", text or "")):
+        norm = re.sub(r"[^\w]+", "", q.lower())
+        if len(norm) >= 20:
+            keys.add(norm[:60])
+    return keys
+
+
+def _used_quotes_block(recent_posts: list) -> str:
+    quotes = []
+    for p in recent_posts:
+        for q in _QUOTE_RE.findall(re.sub(r"<[^>]+>", "", p.get("post_text") or "")):
+            q = re.sub(r"\s+", " ", q).strip()
+            if q not in quotes:
+                quotes.append(q)
+    if not quotes:
+        return ""
+    lines = "\n".join(f"- {q[:160]}" for q in quotes[:60])
+    return (
+        "\nKANALDA ALLAQACHON ISHLATILGAN IQTIBOSLAR (bularning HECH BIRINI qayta "
+        f"ishlatma, boshqa iqtibos tanla):\n{lines}\n"
+    )
 
 
 def _is_generic_idea(idea_text: str) -> bool:
@@ -384,11 +419,15 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
     used_refs = {p["source_ref"] for p in recent_posts if p.get("source_ref")}
     context_block, source_ref, source_page = _pick_context(idea_text, rubrika_hint, used_refs)
     extra_facts = _search_extra_facts(idea_text)
-    recent_block = _recent_block(recent_posts)
+    recent_block = _recent_block(recent_posts) + _used_quotes_block(recent_posts)
+    used_quote_keys = set().union(*(_quote_keys(p.get("post_text") or "") for p in recent_posts))
+    # Matn o'xshashligi faqat yaqin postlar bilan solishtiriladi; ishlatilgan
+    # manba va iqtiboslar esa uzoqroq tarix (bir necha oy) bo'yicha tekshiriladi.
+    similarity_posts = recent_posts[:SIMILARITY_WINDOW]
 
     note = regenerate_note
     data: dict = {}
-    for attempt in range(1, MAX_QC_ATTEMPTS + 1):
+    for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
         prompt = _build_prompt(idea_text, context_block, extra_facts, note, recent_block)
         response = _generate_with_retry(
             TEXT_MODEL,
@@ -400,10 +439,21 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
         )
         data = json.loads(response.text)
 
-        similar = max(recent_posts, key=lambda p: _similarity(data["post_text"], p.get("post_text") or ""),
+        repeated_quotes = _quote_keys(data["post_text"]) & used_quote_keys
+        if repeated_quotes:
+            if attempt == MAX_GENERATION_ATTEMPTS:
+                raise RuntimeError("AI kanalda allaqachon chiqqan iqtibosni qayta tanlayverdi")
+            logger.info("Post kanalda allaqachon chiqqan iqtibosni ishlatdi - qayta yoziladi")
+            note = (
+                "MUHIM: oldingi variantdagi iqtibos kanalda ALLAQACHON chiqqan. Butunlay boshqa "
+                "iqtibos (boshqa gap) tanla va post mavzusini ham o'zgartir."
+            )
+            continue
+
+        similar = max(similarity_posts, key=lambda p: _similarity(data["post_text"], p.get("post_text") or ""),
                       default=None)
         score = _similarity(data["post_text"], similar.get("post_text") or "") if similar else 0.0
-        if score > MAX_SIMILARITY and attempt < MAX_QC_ATTEMPTS:
+        if score > MAX_SIMILARITY and attempt < MAX_GENERATION_ATTEMPTS:
             logger.info("Post oldingisiga juda o'xshash (%.2f) - qayta yoziladi", score)
             note = (
                 f"MUHIM: oldingi variant kanalda allaqachon chiqqan postga juda o'xshab qoldi "
@@ -418,7 +468,7 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
 
         logger.info(
             "Sifat nazorati postni rad etdi (%d/%d-urinish): %s",
-            attempt, MAX_QC_ATTEMPTS, review.get("feedback"),
+            attempt, MAX_GENERATION_ATTEMPTS, review.get("feedback"),
         )
         note = (
             f"MUHIM: oldingi variant sifat nazoratidan o'tmadi. Muharrir izohi: "

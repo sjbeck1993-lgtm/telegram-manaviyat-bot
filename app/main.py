@@ -104,7 +104,9 @@ async def _recent_posts_safe() -> list:
     """Oxirgi postlar - takrorlanmaslik uchun. Baza xato bersa ham post
     yaratish to'xtamasin (shunchaki tarixsiz davom etiladi)."""
     try:
-        return await db.get_recent_posts(limit=40)
+        # ~6 post/kun: 300 ta post taxminan 50 kunlik tarix. Avval 40 ta (≈1 hafta)
+        # edi va bir xil iqtibos roppa-rosa 7 kundan keyin qaytib chiqqan.
+        return await db.get_recent_posts(limit=300)
     except Exception:
         logger.exception("Oxirgi postlarni o'qib bo'lmadi - takrorlanish tekshiruvisiz davom etiladi")
         return []
