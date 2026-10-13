@@ -2,6 +2,7 @@ import base64
 import concurrent.futures
 import json
 import logging
+import re
 import time
 from io import BytesIO
 from pathlib import Path
@@ -16,7 +17,10 @@ except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa 
     Image = None
  
 from . import config, infographic, scheduler
-from .context_loader import RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_relevant_context, pick_relevant_image
+from .context_loader import (
+    RUBRIKALAR_JADVALI, USLUB_QOIDALARI, pick_history_source, pick_page_image, pick_quote_source,
+    pick_random_file_source, pick_relevant_context, pick_relevant_image,
+)
  
 _KUN_NOMLARI = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
  
@@ -164,7 +168,8 @@ POST_SCHEMA = {
 }
  
  
-def _build_prompt(idea_text: str, context_block: str, extra_facts: str, regenerate_note: str = "") -> str:
+def _build_prompt(idea_text: str, context_block: str, extra_facts: str, regenerate_note: str = "",
+                  recent_block: str = "") -> str:
     extra_facts_block = (
         f"\nINTERNETDAN TOPILGAN QO'SHIMCHA MA'LUMOTLAR (agar mos va ishonchli bo'lsa ishlat,\n"
         f"aks holda e'tiborsiz qoldir):\n{extra_facts}\n"
@@ -184,6 +189,7 @@ USLUB QOIDALARI:
 CONTEXT MANBALAR (ustuvor manba, faktlarni birinchi navbatda shundan ol):
 {context_block}
 {extra_facts_block}
+{recent_block}
 FOYDALANUVCHI G'OYASI:
 {idea_text}
  
@@ -288,19 +294,141 @@ aniq nima tuzatish kerakligini yoz."""
         return {"approved": True, "feedback": ""}
  
  
-MAX_QC_ATTEMPTS = 2  # 1-yozish + kerak bo'lsa 1-qayta yozish (sifat nazorati rad etsa)
- 
- 
-def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
-    """To'liq konveyer: 1) statik context, 2) internet qidiruvi, 3) yozish,
-    4) sifat nazorati (kerak bo'lsa avtomatik qayta yozish)."""
-    context_block = pick_relevant_context(idea_text)
+# 1-yozish + kerak bo'lsa qayta yozishlar (takroriy iqtibos, o'xshashlik yoki
+# sifat nazorati rad etsa)
+MAX_GENERATION_ATTEMPTS = 3
+SIMILARITY_WINDOW = 60  # matn o'xshashligi shuncha oxirgi post bilan solishtiriladi
+
+# Yangi post oxirgi postlardan biriga shu darajadan ko'p o'xshasa (so'zlar
+# to'plami bo'yicha), u "takror" deb hisoblanadi va qayta yoziladi.
+MAX_SIMILARITY = 0.35
+
+# Foydalanuvchi g'oyasida shu so'zlardan boshqa aniq mavzu bo'lmasa, g'oya
+# "umumiy" deb hisoblanadi va manba tasodifiy (ishlatilmagan) sahifadan olinadi.
+_GENERIC_IDEA_WORDS = {
+    "post", "tayyorla", "tayyorlang", "yoz", "yozing", "haqida", "bilan", "uchun", "bitta",
+    "qiziqarli", "rubrika", "rubrikasi", "yangiqo'rg'on", "yangiqorgon", "yangiqo'rg'onning",
+    "tumani", "tumanidagi", "tarix", "tarixi", "tarixidan", "tarixiy", "iqtibos", "bilasizmi",
+    "viktorina", "tong", "tun", "xayrli", "kun", "uchun", "ber", "qil", "qilib", "mavzu",
+}
+
+
+def _plain_words(text: str) -> set:
+    text = re.sub(r"<[^>]+>|#\w+|https?://\S+", " ", text or "").lower()
+    return {w for w in re.findall(r"[\w'ʻ’]+", text) if len(w) > 3}
+
+
+def _similarity(a: str, b: str) -> float:
+    wa, wb = _plain_words(a), _plain_words(b)
+    if not wa or not wb:
+        return 0.0
+    return len(wa & wb) / len(wa | wb)
+
+
+# Iqtibos kabi qo'shtirnoq ichidagi gaplar. Iqtibos bir xil bo'lsa, atrofidagi
+# matn boshqacha yozilgan bo'lsa ham post TAKROR hisoblanadi (masalan Avloniyning
+# "Tarbiya biz uchun yo hayot - yo mamot..." so'zlari bir hafta ichida ikki marta
+# chiqqan, so'zlar o'xshashligi esa atigi 22% edi).
+_QUOTE_RE = re.compile(r"[“«„\"]([^”»“\"]{25,})[”»“\"]")
+
+
+def _quote_keys(text: str) -> set:
+    keys = set()
+    for q in _QUOTE_RE.findall(re.sub(r"<[^>]+>", "", text or "")):
+        norm = re.sub(r"[^\w]+", "", q.lower())
+        if len(norm) >= 20:
+            keys.add(norm[:60])
+    return keys
+
+
+def _used_quotes_block(recent_posts: list) -> str:
+    quotes = []
+    for p in recent_posts:
+        for q in _QUOTE_RE.findall(re.sub(r"<[^>]+>", "", p.get("post_text") or "")):
+            q = re.sub(r"\s+", " ", q).strip()
+            if q not in quotes:
+                quotes.append(q)
+    if not quotes:
+        return ""
+    lines = "\n".join(f"- {q[:160]}" for q in quotes[:60])
+    return (
+        "\nKANALDA ALLAQACHON ISHLATILGAN IQTIBOSLAR (bularning HECH BIRINI qayta "
+        f"ishlatma, boshqa iqtibos tanla):\n{lines}\n"
+    )
+
+
+def _is_generic_idea(idea_text: str) -> bool:
+    words = {w.strip(".,!?:;\"'").lower() for w in idea_text.split()}
+    return not {w for w in words if len(w) > 2} - _GENERIC_IDEA_WORDS
+
+
+def _detect_rubrika(idea_text: str) -> "str | None":
+    t = idea_text.lower()
+    if "tarix" in t and ("yangiqo" in t or "qishloq" in t or "mahalla" in t):
+        return "Yangiqo'rg'on tarixidan"
+    if "iqtibos" in t:
+        return "Iqtibos"
+    if "bilasizmi" in t:
+        return "Bilasizmi"
+    return None
+
+
+def _pick_context(idea_text: str, rubrika_hint: "str | None", used_refs: set) -> tuple:
+    """(context_block, source_ref, source_page) qaytaradi. Rejadagi va umumiy
+    g'oyalarda har safar hali ishlatilmagan manba olinadi; aniq mavzuli
+    g'oyalarda (masalan "Navkent tarixi") kalit so'z bo'yicha qidiruv."""
+    hint = rubrika_hint or _detect_rubrika(idea_text)
+    generic = rubrika_hint is not None or _is_generic_idea(idea_text)
+    history_quiz = hint == "Viktorina" and "tarix" in idea_text.lower()
+    if (hint == "Yangiqo'rg'on tarixidan" or history_quiz) and generic:
+        picked = pick_history_source(used_refs)
+        if picked:
+            return picked[1], picked[0], picked[2]
+    if hint == "Iqtibos" and generic:
+        picked = pick_quote_source(used_refs)
+        if picked:
+            return picked[1], picked[0], None
+    if hint == "Bilasizmi" and generic:
+        picked = pick_random_file_source(used_refs)
+        if picked:
+            return picked[1], picked[0], None
+    return pick_relevant_context(idea_text), None, None
+
+
+def _recent_block(recent_posts: list) -> str:
+    if not recent_posts:
+        return ""
+    lines = []
+    for p in recent_posts[:15]:
+        text = re.sub(r"<[^>]+>", "", p.get("post_text") or "")
+        text = re.sub(r"\s+", " ", text).strip()[:140]
+        lines.append(f"- [{p.get('rubrika')}] {text}")
+    return (
+        "\nKANALDA YAQINDA CHIQQAN POSTLAR (bularni TAKRORLAMA - boshqa mavzu, boshqa fakt, "
+        "boshqa boshlanish (hook) va boshqa yakuniy savol tanla; bir xil iboralarni ishlatma):\n"
+        + "\n".join(lines) + "\n"
+    )
+
+
+def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str | None" = None,
+                  recent_posts: "list | None" = None) -> dict:
+    """To'liq konveyer: 1) takrorlanmaydigan manba tanlash, 2) internet qidiruvi,
+    3) yozish, 4) sifat nazorati, 5) oldingi postlarga o'xshashlik tekshiruvi
+    (kerak bo'lsa avtomatik qayta yozish)."""
+    recent_posts = recent_posts or []
+    used_refs = {p["source_ref"] for p in recent_posts if p.get("source_ref")}
+    context_block, source_ref, source_page = _pick_context(idea_text, rubrika_hint, used_refs)
     extra_facts = _search_extra_facts(idea_text)
- 
+    recent_block = _recent_block(recent_posts) + _used_quotes_block(recent_posts)
+    used_quote_keys = set().union(*(_quote_keys(p.get("post_text") or "") for p in recent_posts))
+    # Matn o'xshashligi faqat yaqin postlar bilan solishtiriladi; ishlatilgan
+    # manba va iqtiboslar esa uzoqroq tarix (bir necha oy) bo'yicha tekshiriladi.
+    similarity_posts = recent_posts[:SIMILARITY_WINDOW]
+
     note = regenerate_note
     data: dict = {}
-    for attempt in range(1, MAX_QC_ATTEMPTS + 1):
-        prompt = _build_prompt(idea_text, context_block, extra_facts, note)
+    for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
+        prompt = _build_prompt(idea_text, context_block, extra_facts, note, recent_block)
         response = _generate_with_retry(
             TEXT_MODEL,
             contents=prompt,
@@ -310,28 +438,50 @@ def generate_post(idea_text: str, regenerate_note: str = "") -> dict:
             ),
         )
         data = json.loads(response.text)
- 
+
+        repeated_quotes = _quote_keys(data["post_text"]) & used_quote_keys
+        if repeated_quotes:
+            if attempt == MAX_GENERATION_ATTEMPTS:
+                raise RuntimeError("AI kanalda allaqachon chiqqan iqtibosni qayta tanlayverdi")
+            logger.info("Post kanalda allaqachon chiqqan iqtibosni ishlatdi - qayta yoziladi")
+            note = (
+                "MUHIM: oldingi variantdagi iqtibos kanalda ALLAQACHON chiqqan. Butunlay boshqa "
+                "iqtibos (boshqa gap) tanla va post mavzusini ham o'zgartir."
+            )
+            continue
+
+        similar = max(similarity_posts, key=lambda p: _similarity(data["post_text"], p.get("post_text") or ""),
+                      default=None)
+        score = _similarity(data["post_text"], similar.get("post_text") or "") if similar else 0.0
+        if score > MAX_SIMILARITY and attempt < MAX_GENERATION_ATTEMPTS:
+            logger.info("Post oldingisiga juda o'xshash (%.2f) - qayta yoziladi", score)
+            note = (
+                f"MUHIM: oldingi variant kanalda allaqachon chiqqan postga juda o'xshab qoldi "
+                f"(\"{(similar.get('post_text') or '')[:200]}\"). Butunlay boshqa fakt, boshqa "
+                f"burchak va boshqa so'zlar bilan yoz."
+            )
+            continue
+
         review = _review_post(data, idea_text)
         if review.get("approved", True):
             break
- 
+
         logger.info(
             "Sifat nazorati postni rad etdi (%d/%d-urinish): %s",
-            attempt, MAX_QC_ATTEMPTS, review.get("feedback"),
+            attempt, MAX_GENERATION_ATTEMPTS, review.get("feedback"),
         )
         note = (
             f"MUHIM: oldingi variant sifat nazoratidan o'tmadi. Muharrir izohi: "
             f"\"{review.get('feedback')}\". Shu kamchiliklarni albatta tuzat."
         )
- 
+
+    data["source_ref"] = source_ref
+    data["source_page"] = source_page
+
     # Sifat nazoratidan o'tgan "toza" matnga endi doim bir xil, ishonchli kanal
     # havolasini qo'shamiz - buni AI'ga yozdirmaymiz, chunki u har safar boshqacha
     # yozishi yoki havolani noto'g'ri keltirishi mumkin.
-    # Rasm tanlashda foydalanuvchining qisqa buyrug'i emas (masalan "tayyorla" kabi
-    # umumiy so'zlar hech narsani anglatmaydi), balki AI yozgan TO'LIQ POST MATNI
-    # ishlatiladi - unda "Ravot", "Navkent" kabi aniq joy nomlari bor va shu orqali
-    # to'g'ri rasm ancha aniqroq topiladi (avval "idea_text" ishlatilardi, shuning
-    # uchun mavzuga mos kelmaydigan tasodifiy rasm chiqib qolgan edi).
+    # Rasm tanlashda AI yozgan TO'LIQ POST MATNI ishlatiladi (qisqa buyruq emas).
     data["image_search_text"] = data["post_text"]
     data["post_text"] = _append_channel_cta(data["post_text"])
     return data
@@ -555,55 +705,48 @@ def _try_infographic(search_text: str) -> "bytes | None":
         return None
  
  
-def get_post_image(rubrika: str, search_text: str, image_prompt: str) -> bytes:
-    """Post uchun rasmni 4 bosqichli ustuvorlik bilan tanlaydi (joyga oid
-    rubrikalarda, masalan "Yangiqo'rg'on tarixidan"):
-      1) context/images/ papkasidagi HAQIQIY, qo'lda joylangan rasm;
-      2) topilmasa - internetdan (qayta ishlatish huquqi ochiq) haqiqiy rasm;
-      3) u ham topilmasa - postdagi faktlar asosida o'zimiz chizgan infografika;
-      4) hech biri chiqmasa - AI orqali oddiy tematik rasm generatsiyasi
-         (bu bosqich hech qachon muvaffaqiyatsiz bo'lmaydi, shuning uchun
-         funksiya har doim BIROR rasm bilan qaytadi).
-    Qaysi yo'l tanlanishidan qat'i nazar, oxirida logotip qo'yiladi.
- 
-    MUHIM: search_text sifatida foydalanuvchining qisqa g'oyasi emas, balki
-    generate_post() qaytargan to'liq post matni (image_search_text) berilishi
-    kerak - aks holda "Yangiqo'rg'on tarixidan post tayyorla" kabi umumiy
-    buyruqlarda hech qanday aniq kalit so'z topilmay, mos kelmaydigan rasm
-    tanlanib qoladi."""
+def get_post_image(rubrika: str, search_text: str, image_prompt: str,
+                   source_page: "int | None" = None,
+                   used_image_refs: "set | None" = None) -> "tuple[bytes, str | None]":
+    """Post uchun rasmni tanlaydi va (rasm, image_ref) qaytaradi. Joyga oid
+    rubrikalarda ("Yangiqo'rg'on tarixidan"):
+      1) post yozilgan Yangiqo'rg'onnoma SAHIFASIDAGI haqiqiy rasm;
+      2) bo'lmasa - tavsifi post matniga aniq mos keladigan haqiqiy rasm;
+      3) internetdan (qayta ishlatish huquqi ochiq) haqiqiy rasm;
+      4) postdagi faktlar asosida chizilgan infografika;
+      5) oxirida - AI orqali tematik rasm.
+    Yaqinda ishlatilgan rasmlar qayta tanlanmaydi (used_image_refs)."""
+    used = used_image_refs or set()
     if rubrika in REAL_PHOTO_RUBRIKALAR:
-        real_photo = pick_relevant_image(search_text)
-        if real_photo is not None:
-            logger.info("'%s' rubrikasi uchun mahalliy haqiqiy rasm ishlatildi", rubrika)
-            return _add_logo_watermark(real_photo)
- 
+        real = pick_page_image(source_page, used) if source_page else None
+        if real is None:
+            real = pick_relevant_image(search_text, used)
+        if real is not None:
+            logger.info("'%s' rubrikasi uchun haqiqiy rasm: %s", rubrika, real[1])
+            return _add_logo_watermark(real[0]), real[1]
+
         query = _build_web_search_query(search_text)
         web_photo = _search_web_image(query)
         if web_photo is not None:
             logger.info("'%s' rubrikasi uchun internetdan rasm topildi: %s", rubrika, query)
-            return _add_logo_watermark(web_photo)
- 
+            return _add_logo_watermark(web_photo), None
+
         info_bytes = _try_infographic(search_text)
         if info_bytes is not None:
             logger.info("'%s' rubrikasi uchun infografika chizildi (rasm topilmadi)", rubrika)
-            return _add_logo_watermark(info_bytes)
- 
-        logger.info(
-            "'%s' rubrikasi uchun hech qanday manba topilmadi - "
-            "AI orqali generatsiya qilinadi", rubrika,
-        )
+            return _add_logo_watermark(info_bytes), None
+
+        logger.info("'%s' rubrikasi uchun hech qanday manba topilmadi - AI orqali generatsiya qilinadi", rubrika)
     try:
-        return _add_logo_watermark(generate_image(image_prompt))
+        return _add_logo_watermark(generate_image(image_prompt)), None
     except Exception:
         # AI rasm bera olmasa ham post yo'qolmasin: avval infografika, u ham
         # bo'lmasa - brend ranglaridagi oddiy sarlavhali rasm.
         logger.exception("AI rasm generatsiyasi muvaffaqiyatsiz - zaxira rasmga o'tiladi")
         info_bytes = _try_infographic(search_text)
         if info_bytes is not None:
-            return _add_logo_watermark(info_bytes)
-        return _add_logo_watermark(infographic.render_infographic(rubrika, []))
- 
-
+            return _add_logo_watermark(info_bytes), None
+        return _add_logo_watermark(infographic.render_infographic(rubrika, [])), None
 
 
 def diagnose() -> dict:

@@ -135,6 +135,10 @@ async def _init_schema(pool: asyncpg.Pool):
             );
             """
         )
+        # Takrorlanishni oldini olish uchun: post qaysi manba (sahifa/iqtibos)
+        # va qaysi rasm asosida tayyorlangani saqlanadi.
+        await conn.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS source_ref TEXT;")
+        await conn.execute("ALTER TABLE posts ADD COLUMN IF NOT EXISTS image_ref TEXT;")
         # Joylangan/bekor qilingan postlarning rasmi endi kerak emas - Neon
         # bepul tarifidagi 0.5 GB joyni tejash uchun o'chiramiz.
         await conn.execute(
@@ -162,33 +166,38 @@ async def try_mark_update_processed(update_id: int) -> bool:
 
 @_retry_on_disconnect
 async def create_post(idea_text: str, rubrika: str, post_text: str, image_prompt: str,
-                       image_bytes: bytes, created_by: int, delay_seconds: int) -> int:
+                       image_bytes: bytes, created_by: int, delay_seconds: int,
+                       source_ref: "str | None" = None, image_ref: "str | None" = None) -> int:
     pool = await get_pool()
     publish_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            INSERT INTO posts (idea_text, rubrika, post_text, image_prompt, image_bytes, created_by, publish_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO posts (idea_text, rubrika, post_text, image_prompt, image_bytes, created_by,
+                               publish_at, source_ref, image_ref)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             RETURNING id;
             """,
             idea_text, rubrika, post_text, image_prompt, image_bytes, created_by, publish_at,
+            source_ref, image_ref,
         )
         return row["id"]
 
 
 @_retry_on_disconnect
 async def update_post_content(post_id: int, rubrika: str, post_text: str, image_prompt: str,
-                               image_bytes: bytes, delay_seconds: int):
+                               image_bytes: bytes, delay_seconds: int,
+                               source_ref: "str | None" = None, image_ref: "str | None" = None):
     pool = await get_pool()
     publish_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
     async with pool.acquire() as conn:
         await conn.execute(
             """
-            UPDATE posts SET rubrika=$2, post_text=$3, image_prompt=$4, image_bytes=$5, publish_at=$6
+            UPDATE posts SET rubrika=$2, post_text=$3, image_prompt=$4, image_bytes=$5, publish_at=$6,
+                             source_ref=$7, image_ref=$8
             WHERE id=$1;
             """,
-            post_id, rubrika, post_text, image_prompt, image_bytes, publish_at,
+            post_id, rubrika, post_text, image_prompt, image_bytes, publish_at, source_ref, image_ref,
         )
 
 
@@ -279,3 +288,20 @@ async def get_next_publish_at():
     pool = await get_pool()
     async with pool.acquire() as conn:
         return await conn.fetchval("SELECT min(publish_at) FROM posts WHERE status='pending';")
+
+
+@_retry_on_disconnect
+async def get_recent_posts(limit: int = 40) -> list:
+    """Oxirgi postlar (bekor qilinganlardan tashqari) - AI'ga "bular allaqachon
+    yozilgan, takrorlama" deb ko'rsatish va ishlatilgan sahifa/rasmlarni
+    qayta tanlamaslik uchun."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT rubrika, post_text, source_ref, image_ref FROM posts
+            WHERE status <> 'cancelled' ORDER BY created_at DESC LIMIT $1;
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]

@@ -7,7 +7,9 @@ Ishlash tartibi:
 - Har bir fayl RAG uchun juda katta bo'lmasin deb, Gemini so'roviga yuborishdan oldin
   oddiy kalit so'z mosligi orqali eng tegishli 2-3 ta fayl tanlab olinadi (token tejash uchun).
 """
+import functools
 import os
+import random
 import re
 from pathlib import Path
 
@@ -214,46 +216,170 @@ def _load_images_manifest() -> dict[str, str]:
     return manifest
 
 
-MIN_IMAGE_MATCH_SCORE = 2  # kamida shuncha ball bo'lmasa, "mos rasm yo'q" deb hisoblanadi
+# Tavsif bilan solishtirishda hisobga olinmaydigan, deyarli har bir postda
+# uchraydigan umumiy so'zlar. Avval aynan shular ("yilda", "bo'lib", "mashhur"...)
+# sababli har bir tarix postiga bir xil rasm (9-sahifadagi surat) tushib qolardi.
+_IMAGE_STOPWORDS = {
+    "yilda", "yili", "yillar", "bo'lib", "bo'lgan", "bo'lganlar", "biri", "bilan", "uchun",
+    "mashhur", "tarix", "tarixi", "tarixiy", "tarixidan", "haqida", "qilgan", "etgan",
+    "ularning", "uning", "bizning", "tumani", "tumanimiz", "yangiqo'rg'on", "namangan",
+    "asrda", "asrga", "qadimiy", "zamonasining", "shunday", "hamda", "ammo", "lekin",
+}
+MIN_IMAGE_DISTINCT_MATCHES = 3  # kamida shuncha xil "ma'noli" so'z mos kelishi shart
 
 
-def pick_relevant_image(idea_text: str) -> bytes | None:
-    """context/images/ papkasidagi HAQIQIY rasmlar orasidan g'oyaga eng mos
-    keladiganini tanlaydi. Avval manifest.txt'dagi tavsif (masalan rasm
-    olingan sahifadagi matn) bilan solishtiradi - bu ancha aniqroq moslik
-    beradi; manifest bo'lmasa yoki mos topilmasa, fayl nomidagi so'zlarga
-    qarab urinib ko'radi.
+def _image_page(path: Path) -> "int | None":
+    m = re.match(r"p(\d+)_", path.name)
+    return int(m.group(1)) if m else None
 
-    MUHIM: agar haqiqiy (yetarlicha kuchli) moslik topilmasa, funksiya endi
-    TASODIFIY rasm tanlamaydi - buning o'rniga None qaytaradi. Avval shu
-    yerda "hech bo'lmasa tasodifiy haqiqiy rasm" mantiq bor edi, lekin bu
-    mavzuga umuman aloqasi bo'lmagan rasm chiqib qolishiga sabab bo'lardi
-    (masalan tarixiy voqea haqidagi postga tasodifan boshqa mavzudagi surat
-    tushib qolgan). Endi None qaytarilsa, chaqiruvchi (get_post_image)
-    keyingi, ancha ishonchli bosqichlarga (internet qidiruvi, so'ngra
-    infografika) o'tadi."""
+
+def pick_page_image(page: int, used_image_refs: "set[str] | None" = None) -> "tuple[bytes, str] | None":
+    """Post Yangiqo'rg'onnoma'ning qaysi sahifasi asosida yozilgan bo'lsa, AYNAN
+    o'sha sahifadagi (bo'lmasa keyingi sahifadagi) rasmni oladi - shunda rasm
+    post mazmuniga haqiqatan mos bo'ladi. Yaqinda ishlatilgan rasm qayta
+    olinmaydi."""
+    used = used_image_refs or set()
     images = list_context_images()
+    for target in (page, page + 1):
+        options = [p for p in images if _image_page(p) == target and p.name not in used]
+        if options:
+            chosen = random.choice(options)
+            try:
+                return chosen.read_bytes(), chosen.name
+            except Exception:
+                continue
+    return None
+
+
+def pick_relevant_image(idea_text: str, used_image_refs: "set[str] | None" = None) -> "tuple[bytes, str] | None":
+    """context/images/ dagi rasmlar orasidan post matniga mosini tavsif
+    (manifest.txt) bo'yicha qidiradi. Faqat kamida MIN_IMAGE_DISTINCT_MATCHES
+    ta ma'noli (umumiy bo'lmagan) so'z mos kelsa tanlanadi, yaqinda
+    ishlatilgan rasmlar o'tkazib yuboriladi. Mos rasm bo'lmasa - None
+    (keyingi bosqich: internet qidiruvi, infografika yoki AI rasm)."""
+    used = used_image_refs or set()
+    images = [p for p in list_context_images() if p.name not in used]
     if not images:
         return None
 
-    idea_words = {w.lower() for w in idea_text.split() if len(w) > 3}
+    idea_words = {
+        w.strip(".,;:!?\"«»()").lower() for w in idea_text.split()
+    }
+    idea_words = {w for w in idea_words if len(w) >= 5 and w not in _IMAGE_STOPWORDS}
     if not idea_words:
         return None
 
     manifest = _load_images_manifest()
-    scored = []
+    best = None
     for path in images:
         description = manifest.get(path.name, "")
+        if not description:
+            continue
         desc_words = set(re.split(r"[^\w']+", _cyrillic_to_latin_approx(description)))
-        name_words = set(re.split(r"[_\-.\s]+", path.stem.lower()))
-        score = len(idea_words & desc_words) * 2 + len(idea_words & name_words)
-        scored.append((score, path))
-    scored.sort(key=lambda x: x[0], reverse=True)
-
-    if scored[0][0] < MIN_IMAGE_MATCH_SCORE:
+        matches = len(idea_words & desc_words)
+        if matches >= MIN_IMAGE_DISTINCT_MATCHES and (best is None or matches > best[0]):
+            best = (matches, path)
+    if best is None:
         return None
-
     try:
-        return scored[0][1].read_bytes()
+        return best[1].read_bytes(), best[1].name
     except Exception:
         return None
+
+
+# --- Takrorlanmaydigan manba tanlash -------------------------------------
+# Rejadagi postlarda g'oya matni har kuni deyarli bir xil ("Yangiqo'rg'on
+# tarixidan post tayyorla"), shuning uchun kalit so'z bo'yicha qidiruv har
+# safar kitobning AYNAN BIR XIL bo'lagini qaytarardi va postlar bir-birini
+# takrorlardi. Endi har safar hali ishlatilmagan sahifa/iqtibos tanlanadi va
+# tanlov "source_ref" sifatida bazada saqlanadi.
+
+YANGIQORGONNOMA_FILE = "Yangiqorgonnoma.md"
+IQTIBOS_FILE = "Iqtiboslar_bazasi.md"
+MIN_PAGE_CHARS = 800  # bundan qisqa sahifalar (asosan rasm/sarlavha) o'tkaziladi
+
+
+@functools.lru_cache(maxsize=1)
+def _yangiqorgonnoma_pages() -> dict:
+    path = CONTEXT_DIR / YANGIQORGONNOMA_FILE
+    if not path.exists():
+        return {}
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    parts = re.split(r"\n--- Sahifa (\d+) ---\n", text)
+    pages = {}
+    for i in range(1, len(parts) - 1, 2):
+        pages[int(parts[i])] = parts[i + 1].strip()
+    return pages
+
+
+def pick_history_source(used_refs: "set[str]", max_chars: int = 6000) -> "tuple[str, str, int] | None":
+    """Yangiqo'rg'onnoma'dan hali ishlatilmagan, yetarlicha matnli sahifani
+    tasodifiy tanlaydi. (source_ref, context_matni, sahifa_raqami) qaytaradi."""
+    pages = _yangiqorgonnoma_pages()
+    good = [n for n, t in pages.items() if len(t) >= MIN_PAGE_CHARS]
+    if not good:
+        return None
+    fresh = [n for n in good if f"yangiqorgonnoma:{n}" not in used_refs] or good
+    # Kitobdagi haqiqiy surati bor sahifalarga ustunlik beramiz (3 tadan 2 holatda) -
+    # shunda post rasmi aynan shu sahifadagi mavzuga oid haqiqiy surat bo'ladi.
+    image_pages = {_image_page(p) for p in list_context_images()}
+    with_images = [n for n in fresh if n in image_pages or (n + 1) in image_pages]
+    pool = with_images if with_images and random.random() < 2 / 3 else fresh
+    page = random.choice(pool)
+    text = pages[page]
+    if len(text) < max_chars // 2 and (page + 1) in pages:
+        text += "\n" + pages[page + 1]
+    block = f"### Manba: Yangiqo'rg'onnoma, {page}-sahifa\n{text[:max_chars]}"
+    return f"yangiqorgonnoma:{page}", block, page
+
+
+@functools.lru_cache(maxsize=1)
+def _quote_entries() -> dict:
+    path = CONTEXT_DIR / IQTIBOS_FILE
+    if not path.exists():
+        return {}
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    entries = {}
+    for m in re.finditer(r"^### (\d{3})\s*\n(.*?)(?=^### \d{3}|^# |\Z)", text, re.M | re.S):
+        body = m.group(2).strip()
+        if "**Iqtibos:**" in body:
+            entries[m.group(1)] = body
+    return entries
+
+
+def pick_quote_source(used_refs: "set[str]") -> "tuple[str, str] | None":
+    """Iqtiboslar bazasidan hali ishlatilmagan iqtibosni tanlaydi."""
+    entries = _quote_entries()
+    if not entries:
+        return None
+    fresh = [k for k in entries if f"iqtibos:{k}" not in used_refs]
+    key = random.choice(fresh or list(entries))
+    block = (
+        "### Manba: Iqtiboslar bazasi (FAQAT shu iqtibosni ishlat, matni va muallifini "
+        f"o'zgartirma)\n{entries[key]}"
+    )
+    return f"iqtibos:{key}", block
+
+
+def pick_random_file_source(used_refs: "set[str]", max_chars: int = 5000) -> "tuple[str, str] | None":
+    """'Bilasizmi' kabi rubrikalar uchun: context/ dagi boshqa maqolalardan
+    (Yangiqo'rg'onnoma va iqtiboslar bazasidan tashqari) hali ishlatilmagan
+    tasodifiy bo'lakni tanlaydi."""
+    files = {
+        name: text for name, text in load_context_files().items()
+        if name not in (YANGIQORGONNOMA_FILE, IQTIBOS_FILE) and len(text) > 500
+    }
+    if not files:
+        return None
+    candidates = []
+    for name, text in files.items():
+        for chunk_no in range(0, max(1, len(text) // max_chars)):
+            ref = f"file:{name}:{chunk_no}"
+            if ref not in used_refs:
+                candidates.append((ref, name, chunk_no))
+    if not candidates:
+        name = random.choice(list(files))
+        candidates = [(f"file:{name}:0", name, 0)]
+    ref, name, chunk_no = random.choice(candidates)
+    start = chunk_no * max_chars
+    return ref, f"### Manba: {name}\n{files[name][start:start + max_chars]}"
