@@ -114,10 +114,14 @@ async def _recent_posts_safe() -> list:
 
 async def _make_post_content(idea_text: str, regenerate_note: str, rubrika_hint: "str | None",
                              recent: list) -> tuple:
-    data = await run_in_threadpool(
-        gemini_service.generate_post, idea_text, regenerate_note, rubrika_hint, recent
-    )
     used_images = {p["image_ref"] for p in recent if p.get("image_ref")}
+    data = await run_in_threadpool(
+        gemini_service.generate_post, idea_text, regenerate_note, rubrika_hint, recent, used_images
+    )
+    if data.get("photo_bytes"):
+        # Post kitobdagi surat asosida yozilgan - aynan shu surat qo'yiladi.
+        image_bytes = await run_in_threadpool(gemini_service._add_logo_watermark, data.pop("photo_bytes"))
+        return data, image_bytes, data["photo_ref"]
     image_bytes, image_ref = await run_in_threadpool(
         gemini_service.get_post_image, data["rubrika"], data["image_search_text"], data["image_prompt"],
         data.get("source_page"), used_images,

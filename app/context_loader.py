@@ -370,6 +370,55 @@ def _quote_entries() -> dict:
     return entries
 
 
+# --- "Avval surat, keyin matn" (tarix postlari uchun) --------------------
+# Kitobdagi ~160 suratning izohi yo'q, shuning uchun mos suratni matnga qarab
+# topib bo'lmaydi. Buning o'rniga avval suratni tanlaymiz, keyin Gemini
+# suratni KO'RIB, aynan unda tasvirlangan narsa haqida post yozadi.
+# Faqat kitobning birinchi surat qismi (3-14-sahifalar) tarixga oid: xarita,
+# tog'lar, qadimiy tepaliklar, buloq, qazishmalar, sopol idishlar, qabr toshi,
+# ariqlar. Qolgan suratlar zamonaviy (maktab, dala, tadbirlar) va ko'pincha
+# aniq odamlar tasvirlangan - ular tarix postiga olinmaydi.
+HISTORY_PHOTO_PAGES = range(3, 15)
+# Yaqin plandagi aniq odam tasvirlangan suratlar - tarix postiga qo'yilmaydi.
+EXCLUDED_HISTORY_PHOTOS = {"p009_1_f3a42fed.jpeg", "p012_1_11d9d000.jpeg"}
+# Kitobning arxeologiya, qadimiy qo'rg'on va tepaliklar, buloq va ariqlar
+# haqidagi sahifalari - suratli post faktlari shu yerdan olinadi.
+HISTORY_PHOTO_CONTEXT_PAGES = [2, 59, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81]
+
+
+def history_photos() -> "list[Path]":
+    return sorted(
+        p for p in list_context_images()
+        if _image_page(p) in HISTORY_PHOTO_PAGES and p.name not in EXCLUDED_HISTORY_PHOTOS
+    )
+
+
+def pick_history_photo(used_image_refs: "set[str]") -> "tuple[bytes, str] | None":
+    """Tarixga oid kitob suratlaridan yaqinda ishlatilmaganini tanlaydi."""
+    fresh = [p for p in history_photos() if p.name not in used_image_refs]
+    if not fresh:
+        return None
+    chosen = random.choice(fresh)
+    try:
+        return chosen.read_bytes(), chosen.name
+    except Exception:
+        return None
+
+
+def history_photo_context(photo_name: str, max_chars: int = 24000) -> str:
+    pages = _yangiqorgonnoma_pages()
+    parts = []
+    photo_page = _image_page(IMAGES_DIR / photo_name)
+    caption = pages.get(photo_page, "").strip() if photo_page else ""
+    if len(caption) > 10:
+        parts.append(f"### Surat turgan sahifadagi izoh ({photo_page}-sahifa)\n{caption}")
+    for n in HISTORY_PHOTO_CONTEXT_PAGES:
+        text = pages.get(n, "").strip()
+        if len(text) > 100:
+            parts.append(f"### Manba: Yangiqo'rg'onnoma, {n}-sahifa\n{text}")
+    return "\n\n".join(parts)[:max_chars]
+
+
 def pick_quote_source(used_refs: "set[str]") -> "tuple[str, str] | None":
     """Iqtiboslar bazasidan hali ishlatilmagan iqtibosni tanlaydi."""
     entries = _quote_entries()
