@@ -72,10 +72,45 @@ _client: genai.Client | None = None
 # ishlaydi, faqat model nomi yangilanadi. Rasm modeli (Nano Banana) bo'yicha
 # bunday cheklov yo'q - "gemini-3.1-flash-image" barcha hisoblar uchun ochiq.
 TEXT_MODEL = "gemini-3.6-flash"
-# Asosiy matn modeli "503 high demand" bilan band bo'lib qolsa, shu modellar ketma-ket
-# sinab ko'riladi (nomi noto'g'ri/yopilgan bo'lsa - jim o'tkazib yuboriladi). /diag da
-# qaysi biri ochiqligi ko'rinadi.
-TEXT_MODEL_FALLBACKS = ["gemini-flash-latest", "gemini-flash-lite-latest"]
+# Asosiy matn modeli "503 high demand" bilan band bo'lib qolsa, boshqa "flash" modellar
+# sinab ko'riladi. Modellar nomini taxmin qilmaymiz: akkauntingizga HAQIQATDA ochiq
+# modellar ro'yxati Google'dan so'raladi (qarang: _text_fallbacks, /diag).
+_FALLBACK_CACHE = {"at": 0.0, "models": []}
+_FALLBACK_TTL_SECONDS = 3600
+_FALLBACK_SKIP_WORDS = ("image", "tts", "live", "audio", "embed", "robotics", "computer-use",
+                        "imagen", "veo", "learnlm", "gemma")
+
+
+def _text_fallbacks() -> list:
+    now = time.time()
+    if _FALLBACK_CACHE["models"] and now - _FALLBACK_CACHE["at"] < _FALLBACK_TTL_SECONDS:
+        return _FALLBACK_CACHE["models"]
+    found = []
+    try:
+        for m in get_client().models.list():
+            name = (getattr(m, "name", "") or "").removeprefix("models/")
+            actions = getattr(m, "supported_actions", None)
+            if actions is not None and "generateContent" not in actions:
+                continue
+            if "flash" not in name or name == TEXT_MODEL:
+                continue
+            if any(w in name for w in _FALLBACK_SKIP_WORDS):
+                continue
+            found.append(name)
+    except Exception as e:
+        logger.warning("Modellar ro'yxatini olib bo'lmadi: %s", e)
+        return _FALLBACK_CACHE["models"]
+    # barqarorlari (preview/exp emas) oldinda, yangi versiyalar oldinda; ko'pi bilan 3 ta
+    found.sort(key=lambda n: (("preview" in n) or ("exp" in n), "lite" in n, _neg(n)))
+    _FALLBACK_CACHE["models"] = found[:3]
+    _FALLBACK_CACHE["at"] = now
+    return _FALLBACK_CACHE["models"]
+
+
+def _neg(name: str) -> tuple:
+    """Yangi versiya (masalan 3.6 > 2.5) oldinda turishi uchun."""
+    nums = tuple(-int(x) for x in re.findall(r"\d+", name)[:3])
+    return nums
 IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2"
 # Rasm modeli ba'zi hisoblarda faqat "-preview" nomi bilan ochiq bo'ladi.
 # Birinchisi 404 bersa, keyingisi sinab ko'riladi - shunda model nomi
@@ -128,7 +163,7 @@ def _generate_with_retry(
         busy = _is_overload_error(primary_error) or isinstance(primary_error, concurrent.futures.TimeoutError)
         if model != TEXT_MODEL or not busy:
             raise
-        for fallback in TEXT_MODEL_FALLBACKS:
+        for fallback in _text_fallbacks():
             try:
                 logger.warning("%s band - zaxira model sinab ko'riladi: %s", model, fallback)
                 return _generate_one_model(fallback, contents, config_obj, 1, timeout_seconds, patient=False)
@@ -947,7 +982,8 @@ def diagnose() -> dict:
     tekshiradi (rasm yaratmaydi - pul sarflamaydi)."""
     result = {}
     client = get_client()
-    for model in [TEXT_MODEL, *TEXT_MODEL_FALLBACKS, *IMAGE_MODEL_CANDIDATES]:
+    result["zaxira_matn_modellari"] = _text_fallbacks() or "topilmadi"
+    for model in [TEXT_MODEL, *IMAGE_MODEL_CANDIDATES]:
         try:
             client.models.get(model=model)
             result[model] = "ok"
