@@ -72,6 +72,10 @@ _client: genai.Client | None = None
 # ishlaydi, faqat model nomi yangilanadi. Rasm modeli (Nano Banana) bo'yicha
 # bunday cheklov yo'q - "gemini-3.1-flash-image" barcha hisoblar uchun ochiq.
 TEXT_MODEL = "gemini-3.6-flash"
+# Asosiy matn modeli "503 high demand" bilan band bo'lib qolsa, shu modellar ketma-ket
+# sinab ko'riladi (nomi noto'g'ri/yopilgan bo'lsa - jim o'tkazib yuboriladi). /diag da
+# qaysi biri ochiqligi ko'rinadi.
+TEXT_MODEL_FALLBACKS = ["gemini-flash-latest", "gemini-flash-lite-latest"]
 IMAGE_MODEL = "gemini-3.1-flash-image"  # "Nano Banana 2"
 # Rasm modeli ba'zi hisoblarda faqat "-preview" nomi bilan ochiq bo'ladi.
 # Birinchisi 404 bersa, keyingisi sinab ko'riladi - shunda model nomi
@@ -115,6 +119,33 @@ def _generate_with_retry(
     max_retries: int = MAX_RETRIES,
     timeout_seconds: int = CALL_TIMEOUT_SECONDS,
 ):
+    """Asosiy modelga murojaat; u band/javobsiz bo'lib qolsa (matn modeli uchun) zaxira
+    modellarga o'tadi."""
+    try:
+        return _generate_one_model(model, contents, config_obj, max_retries, timeout_seconds,
+                                   overload_waits=1 if model == TEXT_MODEL else None)
+    except Exception as primary_error:
+        busy = _is_overload_error(primary_error) or isinstance(primary_error, concurrent.futures.TimeoutError)
+        if model != TEXT_MODEL or not busy:
+            raise
+        for fallback in TEXT_MODEL_FALLBACKS:
+            try:
+                logger.warning("%s band - zaxira model sinab ko'riladi: %s", model, fallback)
+                return _generate_one_model(fallback, contents, config_obj, 1, timeout_seconds, patient=False)
+            except Exception as e:
+                logger.warning("Zaxira model (%s) ham ishlamadi: %s", fallback, e)
+        raise primary_error
+
+
+def _generate_one_model(
+    model: str,
+    contents: str,
+    config_obj: "types.GenerateContentConfig | None" = None,
+    max_retries: int = MAX_RETRIES,
+    timeout_seconds: int = CALL_TIMEOUT_SECONDS,
+    patient: bool = True,
+    overload_waits: "int | None" = None,
+):
     client = get_client()
     last_exc: Exception | None = None
     attempt = 0
@@ -140,7 +171,8 @@ def _generate_with_retry(
 
             # Google band bo'lsa - oddiy urinishlar sonidan qat'i nazar,
             # oshib boruvchi pauzalar bilan yana bir necha marta uramiz.
-            if _is_overload_error(e) and overload_count < len(OVERLOAD_DELAYS_SECONDS):
+            max_waits = len(OVERLOAD_DELAYS_SECONDS) if overload_waits is None else overload_waits
+            if patient and _is_overload_error(e) and overload_count < max_waits:
                 delay = OVERLOAD_DELAYS_SECONDS[overload_count]
                 overload_count += 1
                 logger.info("Gemini band - %d soniyadan keyin qayta uriniladi", delay)
@@ -915,7 +947,7 @@ def diagnose() -> dict:
     tekshiradi (rasm yaratmaydi - pul sarflamaydi)."""
     result = {}
     client = get_client()
-    for model in [TEXT_MODEL, *IMAGE_MODEL_CANDIDATES]:
+    for model in [TEXT_MODEL, *TEXT_MODEL_FALLBACKS, *IMAGE_MODEL_CANDIDATES]:
         try:
             client.models.get(model=model)
             result[model] = "ok"
