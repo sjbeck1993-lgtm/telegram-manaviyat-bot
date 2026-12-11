@@ -84,6 +84,12 @@ def _friendly_error_message(e: Exception) -> str:
             "/diag sahifasida ko'rishingiz mumkin."
         )
     text = str(e)
+    if gemini_service._is_daily_quota_error(e):
+        return (
+            "⚠️ Google AI'ning BEPUL tarifdagi kunlik limiti (har modelga kuniga 20 ta so'rov) "
+            "tugagan. Limit ertaga yangilanadi. Doimiy yechim: aistudio.google.com/usage "
+            "orqali hisobni to'ldirib, pullik tarifga o'ting."
+        )
     if gemini_service._is_overload_error(e):
         return (
             "⚠️ Google'ning AI serverlari hozir juda band (503). Bir necha marta "
@@ -289,6 +295,8 @@ async def _run_scheduled_post(entry: dict):
                 "Rejadagi post yaratishda xatolik (%s), %d/%d-urinish",
                 entry["rubrika"], attempt, SCHEDULED_POST_ATTEMPTS,
             )
+            if gemini_service._is_daily_quota_error(e):
+                break  # kunlik limit tugagan - 10 daqiqadan keyin ham o'zgarmaydi
             if attempt < SCHEDULED_POST_ATTEMPTS:
                 await asyncio.sleep(SCHEDULED_POST_RETRY_SECONDS)
     error_text = _friendly_error_message(last_error)
@@ -523,7 +531,7 @@ async def _cron_check_impl():
 
 
 @app.get("/diag/{secret}")
-async def diag(secret: str):
+async def diag(secret: str, test: int = 0):
     """Bot ishlamay qolganda brauzerda ochib, qaysi qism buzilganini ko'rish
     uchun: https://<render-manzil>/diag/<CRON_SECRET>"""
     if secret != config.CRON_SECRET:
@@ -568,7 +576,7 @@ async def diag(secret: str):
         report["db"] = f"XATO: {e!r}"
 
     try:
-        report["gemini"] = await run_in_threadpool(gemini_service.diagnose)
+        report["gemini"] = await run_in_threadpool(gemini_service.diagnose, bool(test))
     except Exception as e:
         report["gemini"] = f"XATO: {e!r}"
 

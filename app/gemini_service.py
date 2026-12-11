@@ -137,6 +137,28 @@ RETRY_DELAY_SECONDS = 3
 OVERLOAD_DELAYS_SECONDS = [10, 30, 60]
 
 
+def _is_daily_quota_error(e: Exception) -> bool:
+    """Bepul tarifdagi KUNLIK so'rovlar limiti tugagan (429 + "PerDay"). Bunday xatoda
+    kutib, qayta urinishning foydasi yo'q - limit ertasi kuni yangilanadi."""
+    text = str(e)
+    return "RESOURCE_EXHAUSTED" in text and ("PerDay" in text or "per day" in text.lower())
+
+
+_EXHAUSTED_UNTIL: dict = {}  # model -> limit yangilanish vaqti (time.time())
+_DEFAULT_EXHAUSTED_SECONDS = 6 * 3600
+
+
+def _mark_exhausted(model: str, e: Exception):
+    m = re.search(r"retryDelay['\"]?:\s*['\"]?(\d+)s", str(e))
+    wait = min(int(m.group(1)), 24 * 3600) if m else _DEFAULT_EXHAUSTED_SECONDS
+    _EXHAUSTED_UNTIL[model] = time.time() + wait
+    logger.warning("%s kunlik limiti tugagan - ~%d daqiqa ishlatilmaydi", model, wait // 60)
+
+
+def _is_exhausted(model: str) -> bool:
+    return _EXHAUSTED_UNTIL.get(model, 0) > time.time()
+
+
 def _is_overload_error(e: Exception) -> bool:
     text = str(e)
     return any(s in text for s in ("503", "UNAVAILABLE", "high demand", "429", "overloaded"))
@@ -154,22 +176,33 @@ def _generate_with_retry(
     max_retries: int = MAX_RETRIES,
     timeout_seconds: int = CALL_TIMEOUT_SECONDS,
 ):
-    """Asosiy modelga murojaat; u band/javobsiz bo'lib qolsa (matn modeli uchun) zaxira
-    modellarga o'tadi."""
-    try:
-        return _generate_one_model(model, contents, config_obj, max_retries, timeout_seconds,
-                                   overload_waits=1 if model == TEXT_MODEL else None)
-    except Exception as primary_error:
-        busy = _is_overload_error(primary_error) or isinstance(primary_error, concurrent.futures.TimeoutError)
-        if model != TEXT_MODEL or not busy:
-            raise
-        for fallback in _text_fallbacks():
-            try:
-                logger.warning("%s band - zaxira model sinab ko'riladi: %s", model, fallback)
-                return _generate_one_model(fallback, contents, config_obj, 1, timeout_seconds, patient=False)
-            except Exception as e:
-                logger.warning("Zaxira model (%s) ham ishlamadi: %s", fallback, e)
-        raise primary_error
+    """Matn modeli uchun: asosiy model band (503) yoki kunlik limiti tugagan (429) bo'lsa,
+    akkauntdagi boshqa "flash" modellarga o'tadi (bepul tarifda har bir modelning limiti
+    alohida). Boshqa modellar (rasm) uchun oddiy urinish."""
+    if model != TEXT_MODEL:
+        return _generate_one_model(model, contents, config_obj, max_retries, timeout_seconds)
+
+    first_error: "Exception | None" = None
+    for i, candidate in enumerate([TEXT_MODEL, *_text_fallbacks()]):
+        if _is_exhausted(candidate):
+            continue
+        try:
+            return _generate_one_model(
+                candidate, contents, config_obj, max_retries if i == 0 else 1, timeout_seconds,
+                patient=(i == 0), overload_waits=1 if i == 0 else None,
+            )
+        except Exception as e:
+            first_error = first_error or e
+            can_switch = (_is_overload_error(e) or _is_daily_quota_error(e)
+                          or isinstance(e, concurrent.futures.TimeoutError))
+            if not can_switch:
+                raise
+            logger.warning("%s ishlamadi (%s) - keyingi model sinab ko'riladi", candidate, str(e)[:120])
+    if first_error is None:  # hamma model kunlik limitda
+        first_error = RuntimeError(
+            "429 RESOURCE_EXHAUSTED: barcha matn modellarining kunlik (bepul tarif) limiti tugagan, PerDay"
+        )
+    raise first_error
 
 
 def _generate_one_model(
@@ -203,6 +236,10 @@ def _generate_one_model(
                 )
             else:
                 logger.warning("Gemini (%s) %d-urinishda muvaffaqiyatsiz: %s", model, attempt, e)
+
+            if _is_daily_quota_error(e):
+                _mark_exhausted(model, e)
+                raise last_exc
 
             # Google band bo'lsa - oddiy urinishlar sonidan qat'i nazar,
             # oshib boruvchi pauzalar bilan yana bir necha marta uramiz.
@@ -493,6 +530,9 @@ def _detect_rubrika(idea_text: str) -> "str | None":
 
 HISTORY_RUBRIKA = "Yangiqo'rg'on tarixidan"
 NEWS_RUBRIKA = "Soha yangiliklari"
+# Bu rubrikalarga internetdan qo'shimcha fakt qidirish shart emas - har kuni 3 ta so'rov tejaladi
+# (bepul tarifda kuniga atigi 20 ta so'rov bor).
+NO_SEARCH_RUBRIKAS = {"Tong", "Iqtibos", "Tun"}
 
 NEWS_POST_INSTRUCTION = """
 YANGILIK POSTI (MUHIM): yuqoridagi CONTEXT - haqiqiy yangilik maqolasi. Rubrika:
@@ -602,7 +642,7 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
         rubrika_hint = HISTORY_RUBRIKA
     else:
         context_block, source_ref, source_page = _pick_context(idea_text, rubrika_hint, used_refs)
-        extra_facts = _search_extra_facts(idea_text)
+        extra_facts = "" if rubrika_hint in NO_SEARCH_RUBRIKAS else _search_extra_facts(idea_text)
     hint_for_block = rubrika_hint or _detect_rubrika(idea_text)
     recent_block = (
         _recent_block(recent_posts)
@@ -977,7 +1017,7 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str,
         return _add_logo_watermark(infographic.render_infographic(rubrika, [])), FALLBACK_IMAGE_REF
 
 
-def diagnose() -> dict:
+def diagnose(run_text_test: bool = False) -> dict:
     """/diag uchun: matn va rasm modellari shu API kaliti bilan ochiqmi-yo'qmi
     tekshiradi (rasm yaratmaydi - pul sarflamaydi)."""
     result = {}
@@ -989,9 +1029,16 @@ def diagnose() -> dict:
             result[model] = "ok"
         except Exception as e:
             result[model] = f"XATO: {e}"
-    try:
-        r = _generate_with_retry(TEXT_MODEL, contents="Faqat 'ok' deb javob ber.", max_retries=1)
-        result["text_test"] = (r.text or "").strip()[:50] or "bo'sh javob"
-    except Exception as e:
-        result["text_test"] = f"XATO: {e!r}"
+    result["kunlik_limiti_tugagan_modellar"] = {
+        m: f"~{int((t - time.time()) // 60)} daqiqadan keyin yangilanadi"
+        for m, t in _EXHAUSTED_UNTIL.items() if t > time.time()
+    } or "yo'q"
+    if run_text_test:  # 1 ta so'rov sarflaydi - faqat /diag/<kod>?test=1 da
+        try:
+            r = _generate_with_retry(TEXT_MODEL, contents="Faqat 'ok' deb javob ber.", max_retries=1)
+            result["text_test"] = (r.text or "").strip()[:50] or "bo'sh javob"
+        except Exception as e:
+            result["text_test"] = f"XATO: {str(e)[:300]}"
+    else:
+        result["text_test"] = "o'tkazib yuborildi (so'rov sarflamaslik uchun); sinash: ?test=1"
     return result
