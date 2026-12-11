@@ -50,22 +50,28 @@ MAX_AGE_DAYS = 3
 FETCH_TIMEOUT = 12
 USER_AGENT = "Mozilla/5.0 (compatible; RMMMYangiqorgonBot/1.0)"
 
-# Sohaga oid kalit o'zaklar (lotin, apostrofsiz). Kirill matn ham avtomatik
-# lotinga o'giriladi (qarang: context_loader._norm_latin).
-TOPIC_STEMS = [
+# Sohaga oid kalit o'zaklar (lotin, apostrofsiz; so'z BOSHIDAN qidiriladi). Kirill
+# matn ham avtomatik lotinga o'giriladi (qarang: context_loader._norm_latin).
+# KUCHLI so'zlar - yangilik shu so'zlardan kamida bittasini o'z ichiga olishi SHART.
+STRONG_STEMS = [
     "talim", "maktab", "oqituvchi", "oqitish", "oquvchi", "talaba", "universitet", "oliygoh",
-    "bogcha", "tarbiya", "bilim", "fan ", "olimp", "matematika", "kitob", "kitobxon", "kutubxona",
-    "adabiyot", "shoir", "yozuvchi", "madaniyat", "sanat", "teatr", "muzey", "meros", "tarix",
-    "arxeolog", "qadriyat", "urf-odat", "an'ana", "anana", "bayram", "navroz", "til ", "davlat tili",
-    "manaviyat", "marifat", "ziyoli", "yoshlar", "oila", "mahalla", "ayollar", "nogiron",
-    "namangan", "yangiqorgon", "fargona", "mutafakkir", "alloma",
+    "bogcha", "tarbiya", "olimpiad", "matematika", "kitob", "kutubxona", "adabiyot", "shoir",
+    "yozuvchi", "madaniyat", "sanat", "teatr", "muzey", "tarixiy", "arxeolog", "qadriyat",
+    "bayram", "navroz", "davlat tili", "manaviyat", "marifat", "ziyoli", "mutafakkir", "alloma",
+    "namangan", "yangiqorgon",
 ]
+# KUCHSIZ so'zlar - yolg'iz o'zi yetarli emas ("oila", "meros" - ko'chmas mulk yoki
+# jinoyat yangiligida ham uchraydi), faqat kuchli so'z bilan birga ballni oshiradi.
+WEAK_STEMS = ["bilim", "oila", "mahalla", "yoshlar", "ayollar", "fargona", "tarix", "meros", "fan "]
+MIN_SCORE = 3  # masalan: sarlavhada kuchli so'z (3) yoki matnda ikkita kuchli so'z (2+2)
 
 # Rasmiy ma'naviyat markazi kanaliga mos kelmaydigan mavzular.
 EXCLUDE_STEMS = [
     "halok", "jinoyat", "qotil", "oldirdi", "oldirgan", "qamal", "sudlan", "hibsga", "ushlandi",
     "portlash", "avariya", "yongin", "zorlash", "firibgar", "pora ", "urush", "zilzila",
     "yuk mashina", "yol-transport", "kokain", "geroin", "giyohvand", "suitsid", "ozini osdi",
+    "kochmas mulk", "dollar", "kredit", "ipoteka", "valyuta", "soliq", "bitkoin", "kripto",
+    "sanatoriy", "futbol", "chempionat", "bukmeker",
 ]
 
 
@@ -145,18 +151,31 @@ def parse_feed(xml_bytes: bytes) -> list:
     return items
 
 
+def _has_stem(text: str, stem: str) -> bool:
+    """Kalit o'zak so'z BOSHIDA kelganda mos hisoblanadi ("meros" -> "merosxo'r" emas, faqat
+    so'z boshida; "kitob" -> "kitobxon" mos)."""
+    return re.search(r"(?<![a-z])" + re.escape(stem), text) is not None
+
+
 def _score(item: dict) -> int:
     text = _norm_latin(f"{item['title']} {item['summary']}")
     title = _norm_latin(item["title"])
     if any(s in text for s in EXCLUDE_STEMS):
         return 0
-    score = 0
-    for stem in TOPIC_STEMS:
-        if stem in title:
+    score = strong_hits = 0
+    for stem in STRONG_STEMS:
+        if _has_stem(title, stem):
+            score += 3
+            strong_hits += 1
+        elif _has_stem(text, stem):
             score += 2
-        elif stem in text:
+            strong_hits += 1
+    if strong_hits == 0:
+        return 0
+    for stem in WEAK_STEMS:
+        if _has_stem(text, stem):
             score += 1
-    return score
+    return score if score >= MIN_SCORE else 0
 
 
 def _ref(link: str) -> str:
