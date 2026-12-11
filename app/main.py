@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request, HTTPException
 from starlette.concurrency import run_in_threadpool
 
-from . import config, db, telegram_service, gemini_service, scheduler
+from . import config, db, news_service, telegram_service, gemini_service, scheduler
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("main")
@@ -77,6 +77,12 @@ def _friendly_error_message(e: Exception) -> str:
             "Google tomonidagi muammo. Iltimos, bir necha daqiqadan so'ng "
             "g'oyangizni qayta yuboring."
         )
+    if isinstance(e, news_service.NoNewsError):
+        return (
+            "📰 Hozircha sohaga oid yangi yangilik topilmadi (yoki yangilik lentalari ochilmadi), "
+            "shuning uchun bugungi yangilik posti tayyorlanmadi. Lentalar holatini "
+            "/diag sahifasida ko'rishingiz mumkin."
+        )
     text = str(e)
     if gemini_service._is_overload_error(e):
         return (
@@ -91,13 +97,33 @@ def _friendly_error_message(e: Exception) -> str:
         )
     if "exceeded the quota" in text:
         return (
-            "⚠️ Neon bazasining bepul oylik limiti tugagan. console.neon.tech'da yangi "
-            "loyiha ochib, Render'dagi DATABASE_URL'ni almashtiring (DEPLOY.md, 6-bo'lim)."
+            "⚠️ Baza (Neon) bepul oylik limiti tugagan. Yangi bazaga (masalan Supabase) o'tib, "
+            "Render'dagi DATABASE_URL'ni almashtiring (DEPLOY.md, 6-bo'lim)."
         )
     return (
         f"⚠️ Xatolik yuz berdi: {e or type(e).__name__}. "
         f"Iltimos, birozdan so'ng qayta urinib ko'ring."
     )
+
+
+# Rasm yaratib bo'lmagan (zaxira rasmli) post sifatsiz ko'rinadi - shuning uchun u
+# kanalga O'ZI chiqmaydi: adminga ogohlantirish bilan yuboriladi va faqat admin
+# "Tasdiqlash" bosganda joylanadi (yoki "Qayta yaratish" bilan yangi rasm so'raladi).
+HOLD_SECONDS = 30 * 24 * 3600
+FALLBACK_WARNING = (
+    "⚠️ <b>Rasm yaratilmadi</b> (Google AI hisobi yoki tarmoq muammosi bo'lishi mumkin: "
+    "aistudio.google.com/usage). Shuning uchun post avtomatik joylanmaydi - "
+    "«Tasdiqlash» bosing yoki «Qayta yaratish» bilan qayta urinib ko'ring.\n\n"
+)
+
+
+def _publish_delay(image_ref: "str | None") -> int:
+    return HOLD_SECONDS if image_ref == gemini_service.FALLBACK_IMAGE_REF else config.AUTO_PUBLISH_DELAY_SECONDS
+
+
+def _preview_caption(data: dict, image_ref: "str | None") -> str:
+    warning = FALLBACK_WARNING if image_ref == gemini_service.FALLBACK_IMAGE_REF else ""
+    return _safe_caption(f"{warning}<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}")
 
 
 async def _recent_posts_safe() -> list:
@@ -141,13 +167,13 @@ async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate
         image_prompt=data["image_prompt"],
         image_bytes=image_bytes,
         created_by=created_by,
-        delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
+        delay_seconds=_publish_delay(image_ref),
         source_ref=data.get("source_ref"),
         image_ref=image_ref,
     )
     _invalidate_due_cache()
 
-    caption = _safe_caption(f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}")
+    caption = _preview_caption(data, image_ref)
     message_ids = {}
     for admin_id in config.ADMIN_IDS:
         try:
@@ -182,13 +208,13 @@ async def _regenerate_and_update(post_id: int):
         post_text=data["post_text"],
         image_prompt=data["image_prompt"],
         image_bytes=image_bytes,
-        delay_seconds=config.AUTO_PUBLISH_DELAY_SECONDS,
+        delay_seconds=_publish_delay(image_ref),
         source_ref=data.get("source_ref"),
         image_ref=image_ref,
     )
     _invalidate_due_cache()
 
-    caption = _safe_caption(f"<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}")
+    caption = _preview_caption(data, image_ref)
     message_ids = post["admin_message_ids"] or {}
     for chat_id_str, message_id in message_ids.items():
         try:
@@ -246,6 +272,16 @@ async def _run_scheduled_post(entry: dict):
     for attempt in range(1, SCHEDULED_POST_ATTEMPTS + 1):
         try:
             await _generate_and_send_preview(idea_text, created_by, rubrika_hint=entry["rubrika"])
+            return
+        except news_service.NoNewsError as e:
+            # Bu Google xatosi emas - qayta urinishdan foyda yo'q, lekin bot ham
+            # sifatsiz "to'ldirma" post chiqarmaydi.
+            logger.info("Yangilik rubrikasi o'tkazib yuborildi: %s", e)
+            for admin_id in config.ADMIN_IDS:
+                try:
+                    await telegram_service.send_message(admin_id, f"ℹ️ {_friendly_error_message(e)}")
+                except Exception:
+                    pass
             return
         except Exception as e:
             last_error = e
@@ -535,5 +571,10 @@ async def diag(secret: str):
         report["gemini"] = await run_in_threadpool(gemini_service.diagnose)
     except Exception as e:
         report["gemini"] = f"XATO: {e!r}"
+
+    try:
+        report["news_feeds"] = await run_in_threadpool(news_service.diagnose)
+    except Exception as e:
+        report["news_feeds"] = f"XATO: {e!r}"
 
     return report

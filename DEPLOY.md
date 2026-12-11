@@ -65,3 +65,26 @@ boshida yangilanadi. Kutmaslik uchun console.neon.tech'da yangi Project yarating
 connection string'ni Render'dagi `DATABASE_URL` ga qo'ying - jadvallar o'zi yaratiladi.
 Kod bazaga faqat kerak bo'lganda murojaat qiladi va joylangan postlarning rasmlarini
 o'chiradi, shuning uchun limit endi tez tugamasligi kerak.
+
+### Supabase'ga o'tish (Neon limiti qayta-qayta tugasa)
+Supabase bepul tarifida Neon'dagidek oylik "compute soat" limiti yo'q. supabase.com'da
+yangi loyiha oching → **Connect** → **Session pooler** (IPv4) satrini nusxalang va
+`[YOUR-PASSWORD]` o'rniga baza parolini qo'yib, Render'dagi `DATABASE_URL` ga joylang.
+Jadvallar o'zi yaratiladi (eski post tarixi ko'chmaydi - kerak bo'lsa pg_dump bilan ko'chiring).
+
+## 7. "Soha yangiliklari" rubrikasi
+Har kuni 10:27 da bot ta'lim, ma'naviyat-ma'rifat, madaniyat va mahalliy yangiliklarni
+RSS lentalardan oladi, o'z so'zlari bilan qisqa postga aylantiradi va oxirida manbani
+ko'rsatadi (Telegram'da "yangilik" deb yozsangiz ham shu rubrika ishlaydi).
+- `NEWS_FEEDS` (ixtiyoriy): vergul bilan ajratilgan RSS manzillar. Bo'sh bo'lsa,
+  `news_service.py` dagi standart ro'yxat ishlatiladi. Qaysi lenta ishlayotganini
+  `/diag/<CRON_SECRET>` sahifasidagi `news_feeds` bo'limida ko'rasiz.
+- `NEWS_USE_SOURCE_IMAGE` (ixtiyoriy): `0` bo'lsa yangilikdagi surat olinmaydi, AI rasm
+  ishlatiladi (mualliflik huquqi xavfini kamaytirish uchun).
+- Mos yangilik topilmasa, bot post chiqarmaydi va adminga xabar beradi.
+
+## 8. Rasm yaratilmasa
+AI rasm yaratib bo'lmasa (masalan Google hisobida mablag' tugasa), tayyorlangan zaxira rasmli
+post kanalga O'ZI chiqmaydi: adminga ogohlantirish bilan yuboriladi, faqat "Tasdiqlash"
+bosilganda joylanadi. "Yangiqo'rg'on tarixidan" rubrikasi esa kitobdagi haqiqiy suratlarni
+aylantirib ishlatadi (hammasi ishlatilsa, eng eskisi qayta olinadi).

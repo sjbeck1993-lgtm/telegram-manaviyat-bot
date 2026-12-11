@@ -55,6 +55,14 @@ SCHEDULE = [
         ],
     },
     {
+        "rubrika": "Soha yangiliklari",
+        "time": time(10, 27),
+        "days": None,
+        "ideas": [
+            "Ta'lim, ma'naviyat-ma'rifat va madaniyat sohasidagi eng dolzarb yangilikni qisqa post qilib tayyorla.",
+        ],
+    },
+    {
         "rubrika": "Bilasizmi",
         "time": time(16, 57),
         "days": None,

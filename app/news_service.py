@@ -1,0 +1,282 @@
+"""
+"Soha yangiliklari" rubrikasi uchun yangilik manbasi.
+
+Ishlash tartibi:
+1. Ishonchli O'zbekiston yangilik saytlarining RSS lentalari o'qiladi (ro'yxat
+   NEWS_FEEDS muhit o'zgaruvchisi orqali almashtirilishi mumkin).
+2. Faqat oxirgi MAX_AGE_DAYS kun ichidagi va bizning sohaga (ta'lim,
+   ma'naviyat-ma'rifat, madaniyat, tarix, yoshlar, oila, mahalla...) oid
+   yangiliklar qoldiriladi; jinoyat/halokat kabi mavzular tashlab yuboriladi.
+3. Kanalda allaqachon chiqqan yangilik (havola bo'yicha) qayta olinmaydi.
+4. Tanlangan yangilikning matni va (agar ruxsat berilgan bo'lsa) suratini
+   sahifadan olamiz - Gemini uni O'Z SO'ZLARI bilan qisqa postga aylantiradi
+   va oxirida manba ko'rsatiladi.
+
+Hech narsa topilmasa NoNewsError ko'tariladi - bot sifatsiz post chiqarmaydi.
+"""
+import hashlib
+import html
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from io import BytesIO
+from urllib.parse import urlsplit
+from xml.etree import ElementTree as ET
+
+import httpx
+
+from . import config
+from .context_loader import _norm_latin
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+logger = logging.getLogger("news_service")
+
+# MUHIM: bu manzillarni dasturchi tomondan jonli tekshirib bo'lmadi (tarmoq
+# cheklovi) - shuning uchun ular ishlamasa, Render'da NEWS_FEEDS o'zgaruvchisiga
+# vergul bilan ajratilgan o'zingizning RSS manzillaringizni yozing. Qaysi lenta
+# ishlayotganini /diag/<CRON_SECRET> sahifasida ko'rasiz.
+DEFAULT_FEEDS = [
+    "https://kun.uz/news/rss",
+    "https://daryo.uz/feed",
+    "https://www.gazeta.uz/uz/rss/",
+]
+
+MAX_AGE_DAYS = 3
+FETCH_TIMEOUT = 12
+USER_AGENT = "Mozilla/5.0 (compatible; RMMMYangiqorgonBot/1.0)"
+
+# Sohaga oid kalit o'zaklar (lotin, apostrofsiz). Kirill matn ham avtomatik
+# lotinga o'giriladi (qarang: context_loader._norm_latin).
+TOPIC_STEMS = [
+    "talim", "maktab", "oqituvchi", "oqitish", "oquvchi", "talaba", "universitet", "oliygoh",
+    "bogcha", "tarbiya", "bilim", "fan ", "olimp", "matematika", "kitob", "kitobxon", "kutubxona",
+    "adabiyot", "shoir", "yozuvchi", "madaniyat", "sanat", "teatr", "muzey", "meros", "tarix",
+    "arxeolog", "qadriyat", "urf-odat", "an'ana", "anana", "bayram", "navroz", "til ", "davlat tili",
+    "manaviyat", "marifat", "ziyoli", "yoshlar", "oila", "mahalla", "ayollar", "nogiron",
+    "namangan", "yangiqorgon", "fargona", "mutafakkir", "alloma",
+]
+
+# Rasmiy ma'naviyat markazi kanaliga mos kelmaydigan mavzular.
+EXCLUDE_STEMS = [
+    "halok", "jinoyat", "qotil", "oldirdi", "oldirgan", "qamal", "sudlan", "hibsga", "ushlandi",
+    "portlash", "avariya", "yongin", "zorlash", "firibgar", "pora ", "urush", "zilzila",
+    "yuk mashina", "yol-transport", "kokain", "geroin", "giyohvand", "suitsid", "ozini osdi",
+]
+
+
+class NoNewsError(RuntimeError):
+    """Mos, yangi yangilik topilmadi (bot post chiqarmaydi)."""
+
+
+def _feeds() -> list:
+    raw = getattr(config, "NEWS_FEEDS", "") or ""
+    custom = [u.strip() for u in raw.split(",") if u.strip()]
+    return custom or DEFAULT_FEEDS
+
+
+def _strip_tags(text: str) -> str:
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text or "", flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _child_text(elem, *names) -> str:
+    for child in elem:
+        if _local(child.tag) in names and (child.text or "").strip():
+            return child.text.strip()
+    return ""
+
+
+def _parse_date(value: str) -> "datetime | None":
+    if not value:
+        return None
+    try:
+        dt = parsedate_to_datetime(value)
+    except Exception:
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except Exception:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def parse_feed(xml_bytes: bytes) -> list:
+    """RSS 2.0 va Atom lentalarini [{title, link, summary, published, image}] ga o'giradi."""
+    # XML "entity" hujumlaridan (billion laughs) himoya: DOCTYPE/ENTITY bor lentalar o'tkazib yuboriladi.
+    head = xml_bytes[:4000].lower()
+    if b"<!entity" in head or b"<!doctype" in head and b"[" in head:
+        raise ValueError("Xavfli XML (ENTITY) - o'tkazib yuborildi")
+    root = ET.fromstring(xml_bytes)
+    items = []
+    for elem in root.iter():
+        if _local(elem.tag) not in ("item", "entry"):
+            continue
+        link = _child_text(elem, "link")
+        if not link:  # Atom: <link href="..."/>
+            for child in elem:
+                if _local(child.tag) == "link" and child.get("href"):
+                    link = child.get("href")
+                    break
+        image = None
+        for child in elem:
+            name = _local(child.tag)
+            if name in ("enclosure", "content", "thumbnail") and child.get("url"):
+                if name == "enclosure" and "image" not in (child.get("type") or "image"):
+                    continue
+                image = child.get("url")
+                break
+        title = _strip_tags(_child_text(elem, "title"))
+        summary = _strip_tags(_child_text(elem, "description", "summary", "encoded", "content"))
+        published = _parse_date(_child_text(elem, "pubdate", "published", "updated", "date"))
+        if title and link:
+            items.append({"title": title, "link": link.strip(), "summary": summary,
+                          "published": published, "image": image})
+    return items
+
+
+def _score(item: dict) -> int:
+    text = _norm_latin(f"{item['title']} {item['summary']}")
+    title = _norm_latin(item["title"])
+    if any(s in text for s in EXCLUDE_STEMS):
+        return 0
+    score = 0
+    for stem in TOPIC_STEMS:
+        if stem in title:
+            score += 2
+        elif stem in text:
+            score += 1
+    return score
+
+
+def _ref(link: str) -> str:
+    return "news:" + hashlib.sha1(link.encode("utf-8")).hexdigest()[:16]
+
+
+def _source_name(link: str) -> str:
+    host = urlsplit(link).netloc.lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _fetch(url: str) -> bytes:
+    resp = httpx.get(url, timeout=FETCH_TIMEOUT, follow_redirects=True,
+                     headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    resp.raise_for_status()
+    return resp.content
+
+
+def fetch_candidates(now: "datetime | None" = None) -> list:
+    """Barcha lentalardan sohaga oid, yangi yangiliklar (eng yaxshisi birinchi)."""
+    now = now or datetime.now(timezone.utc)
+    oldest = now - timedelta(days=MAX_AGE_DAYS)
+    found = []
+    for url in _feeds():
+        try:
+            items = parse_feed(_fetch(url))
+        except Exception as e:
+            logger.warning("Yangilik lentasi o'qilmadi (%s): %s", url, e)
+            continue
+        for item in items:
+            if item["published"] is not None and item["published"] < oldest:
+                continue
+            score = _score(item)
+            if score <= 0:
+                continue
+            item["score"] = score
+            item["ref"] = _ref(item["link"])
+            item["source"] = _source_name(item["link"])
+            found.append(item)
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    found.sort(key=lambda i: (i["score"], i["published"] or epoch), reverse=True)
+    return found
+
+
+def _meta_content(page: str, prop: str) -> "str | None":
+    for pat in (
+        rf'<meta[^>]+(?:property|name)=["\']{prop}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{prop}["\']',
+    ):
+        m = re.search(pat, page, re.I)
+        if m:
+            return html.unescape(m.group(1)).strip()
+    return None
+
+
+def _article_details(link: str) -> dict:
+    """Maqola sahifasidan to'liq matn (abzatslar) va og:image ni oladi."""
+    try:
+        page = _fetch(link).decode("utf-8", errors="ignore")
+    except Exception as e:
+        logger.warning("Yangilik sahifasi ochilmadi (%s): %s", link, e)
+        return {"text": "", "image": None}
+    paragraphs = [_strip_tags(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", page, re.S | re.I)]
+    text = " ".join(p for p in paragraphs if len(p) > 60)[:3500]
+    return {"text": text, "image": _meta_content(page, "og:image")}
+
+
+def _download_image(url: str) -> "bytes | None":
+    if not url or Image is None:
+        return None
+    try:
+        data = _fetch(url)
+        img = Image.open(BytesIO(data))
+        img.load()
+        if img.width < 400 or img.height < 250:
+            return None
+        out = BytesIO()
+        img.convert("RGB").save(out, format="JPEG", quality=90)
+        return out.getvalue()
+    except Exception as e:
+        logger.warning("Yangilik surati yuklanmadi (%s): %s", url, e)
+        return None
+
+
+def pick_news(used_refs: set, now: "datetime | None" = None) -> dict:
+    """Hali ishlatilmagan eng mos yangilikni qaytaradi yoki NoNewsError ko'taradi."""
+    for item in fetch_candidates(now):
+        if item["ref"] in used_refs:
+            continue
+        details = _article_details(item["link"])
+        text = details["text"] or item["summary"]
+        if len(text) < 120:  # mazmunsiz/juda qisqa - post yozishga yetmaydi
+            continue
+        image = None
+        if getattr(config, "NEWS_USE_SOURCE_IMAGE", True):
+            image = _download_image(item.get("image") or details["image"])
+        return {**item, "text": text, "image_bytes": image}
+    raise NoNewsError("Hozircha sohaga oid yangi yangilik topilmadi")
+
+
+def format_context(news: dict) -> str:
+    published = news["published"].strftime("%Y-%m-%d") if news.get("published") else "noma'lum"
+    return (
+        f"### Manba: {news['source']} ({published})\n"
+        f"Sarlavha: {news['title']}\n"
+        f"Havola: {news['link']}\n\n"
+        f"Yangilik matni:\n{news['text']}"
+    )
+
+
+def source_line(news: dict) -> str:
+    return f'🔗 Manba: <a href="{html.escape(news["link"], quote=True)}">{html.escape(news["source"])}</a>'
+
+
+def diagnose() -> dict:
+    """/diag uchun: har bir lenta nechta yozuv berayotganini ko'rsatadi."""
+    report = {}
+    for url in _feeds():
+        try:
+            report[url] = f"ok, {len(parse_feed(_fetch(url)))} ta yozuv"
+        except Exception as e:
+            report[url] = f"XATO: {e!r}"
+    return report

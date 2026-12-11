@@ -26,6 +26,7 @@ RUBRIKALAR_JADVALI = """
 |-------|--------------------------|--------------------------------------|-----------------------------|
 | 05:57 | Tong                     | Kun boshlanishi                      | Har kuni                    |
 | 07:57 | Iqtibos                  | Yo'lda o'qiladigan qisqa fikr        | Har kuni                    |
+| 10:27 | Soha yangiliklari        | Ta'lim, ma'naviyat, madaniyat yangiliklari | Har kuni              |
 | 12:57 | Yangiqo'rg'on tarixidan  | Tushlik tanaffusi - uzunroq o'qish   | Dushanba, Chorshanba, Juma  |
 | 16:57 | Bilasizmi                | Bilim va qiziqarli faktlar           | Har kuni                    |
 | 18:57 | Viktorina                | 3 ta savol                           | Har kuni                    |
@@ -393,12 +394,26 @@ def history_photos() -> "list[Path]":
     )
 
 
-def pick_history_photo(used_image_refs: "set[str]") -> "tuple[bytes, str] | None":
-    """Tarixga oid kitob suratlaridan yaqinda ishlatilmaganini tanlaydi."""
-    fresh = [p for p in history_photos() if p.name not in used_image_refs]
-    if not fresh:
+def pick_history_photo(used_image_refs: "set[str]",
+                       recent_order: "list[str] | None" = None) -> "tuple[bytes, str] | None":
+    """Tarixga oid kitob suratlaridan tanlaydi. Avval hali ishlatilmaganlar;
+    hammasi ishlatib bo'lingan bo'lsa (kitobda atigi ~22 ta tarixiy surat bor) -
+    ENG UZOQ vaqt oldin ishlatilgani (recent_order: yangidan eskiga rasm nomlari)
+    qayta olinadi. Shunda tarix posti hech qachon rasmsiz/infografikasiz qolmaydi
+    va bir xil surat ketma-ket chiqmaydi."""
+    photos = history_photos()
+    if not photos:
         return None
-    chosen = random.choice(fresh)
+    fresh = [p for p in photos if p.name not in used_image_refs]
+    if fresh:
+        chosen = random.choice(fresh)
+    else:
+        order = recent_order or []
+        last_use = {}
+        for idx, name in enumerate(order):
+            last_use.setdefault(name, idx)  # eng yangi ishlatilgan o'rni
+        oldest_idx = max(last_use.get(p.name, len(order)) for p in photos)
+        chosen = random.choice([p for p in photos if last_use.get(p.name, len(order)) == oldest_idx])
     try:
         return chosen.read_bytes(), chosen.name
     except Exception:

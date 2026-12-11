@@ -16,7 +16,7 @@ try:
 except ImportError:  # Pillow hali requirements.txt orqali o'rnatilmagan bo'lsa ham dastur buzilmasin
     Image = None
  
-from . import config, infographic, scheduler
+from . import config, infographic, news_service, scheduler
 from .context_loader import (
     RUBRIKALAR_JADVALI, USLUB_QOIDALARI, history_photo_context, pick_history_photo,
     pick_history_source, pick_quote_source,
@@ -157,7 +157,8 @@ POST_SCHEMA = {
     "properties": {
         "rubrika": {
             "type": "string",
-            "enum": ["Tong", "Iqtibos", "Yangiqo'rg'on tarixidan", "Bilasizmi", "Viktorina", "Tun"],
+            "enum": ["Tong", "Iqtibos", "Yangiqo'rg'on tarixidan", "Soha yangiliklari", "Bilasizmi",
+                     "Viktorina", "Tun"],
         },
         "post_text": {"type": "string"},
         "image_prompt": {
@@ -418,10 +419,32 @@ def _detect_rubrika(idea_text: str) -> "str | None":
         return "Iqtibos"
     if "bilasizmi" in t:
         return "Bilasizmi"
+    if "yangilik" in t:
+        return NEWS_RUBRIKA
     return None
 
 
 HISTORY_RUBRIKA = "Yangiqo'rg'on tarixidan"
+NEWS_RUBRIKA = "Soha yangiliklari"
+
+NEWS_POST_INSTRUCTION = """
+YANGILIK POSTI (MUHIM): yuqoridagi CONTEXT - haqiqiy yangilik maqolasi. Rubrika:
+"Soha yangiliklari".
+- Yangilikni O'Z SO'ZLARING bilan, qisqa va aniq qilib qayta yoz: maqoladan gaplarni
+  AYNAN KO'CHIRMA, tartibi va ifodasini o'zgartir.
+- Faqat maqoladagi faktlardan foydalan. Sana, raqam, ism va lavozimni o'zgartirma, o'zingdan
+  fakt qo'shma, o'z fikringni yoki baho berma - neytral, rasmiy-xabar ohangida yoz.
+- Sarlavhani 📰 bilan boshla, 2-3 qisqa abzats, eng muhim joylarni <b>qalin</b> qil.
+- Oxirida o'quvchini fikr bildirishga undaydigan bitta qisqa savol va 2-3 hashtag qo'y.
+- "Manba" qatorini O'ZING YOZMA - u keyin avtomatik qo'shiladi.
+- Post matni (hashtaglar bilan) 650 belgidan OSHMASIN.
+- image_prompt maydoniga yangilik mavzusiga mos, odam yuzi yaqin planda bo'lmagan, matnsiz
+  rasmning qisqa inglizcha tavsifini yoz.
+"""
+
+# Rasm yaratib bo'lmaganda (Google hisobi, tarmoq...) tayyorlangan zaxira rasmning belgisi:
+# bunday post kanalga o'zi chiqmaydi, adminga ogohlantirish bilan yuboriladi.
+FALLBACK_IMAGE_REF = "fallback"
 
 PHOTO_POST_INSTRUCTION = """
 SURATLI POST (MUHIM): ushbu so'rovga Yangiqo'rg'onnoma kitobidan olingan HAQIQIY SURAT
@@ -492,11 +515,20 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
     recent_posts = recent_posts or []
     used_refs = {p["source_ref"] for p in recent_posts if p.get("source_ref")}
     photo = None
-    if _wants_book_photo(idea_text, rubrika_hint):
-        photo = pick_history_photo(used_image_refs or set())
+    news = None
+    if (rubrika_hint or _detect_rubrika(idea_text)) == NEWS_RUBRIKA:
+        news = news_service.pick_news(used_refs)  # topilmasa NoNewsError
+        rubrika_hint = NEWS_RUBRIKA
+    elif _wants_book_photo(idea_text, rubrika_hint):
+        recent_order = [p["image_ref"] for p in recent_posts if p.get("image_ref")]
+        photo = pick_history_photo(used_image_refs or set(), recent_order)
         if photo is None:
-            logger.info("Tarixiy kitob suratlari yaqinda ishlatib bo'lingan - matnli post yoziladi")
-    if photo is not None:
+            logger.info("Tarixiy kitob suratlari topilmadi - matnli post yoziladi")
+    if news is not None:
+        context_block = news_service.format_context(news)
+        source_ref, source_page = news["ref"], None
+        extra_facts = ""
+    elif photo is not None:
         context_block = history_photo_context(photo[1])
         source_ref, source_page = f"photo:{photo[1]}", None
         extra_facts = ""
@@ -520,7 +552,9 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
     for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
         prompt = _build_prompt(idea_text, context_block, extra_facts, note, recent_block)
         contents = prompt
-        if photo is not None:
+        if news is not None:
+            contents = prompt + NEWS_POST_INSTRUCTION
+        elif photo is not None:
             contents = [
                 types.Part.from_bytes(data=photo[0], mime_type="image/jpeg"),
                 prompt + PHOTO_POST_INSTRUCTION,
@@ -598,6 +632,13 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
     if photo is not None:
         data["rubrika"] = HISTORY_RUBRIKA
         data["photo_bytes"], data["photo_ref"] = photo
+    if news is not None:
+        data["rubrika"] = NEWS_RUBRIKA
+        # Manba qatorini AI'ga yozdirmaymiz - havola va nom doim to'g'ri bo'lsin.
+        data["post_text"] = data["post_text"].rstrip() + "\n\n" + news_service.source_line(news)
+        if news.get("image_bytes"):
+            data["photo_bytes"] = news["image_bytes"]
+            data["photo_ref"] = "newsimg:" + news["ref"][5:]
 
     # Sifat nazoratidan o'tgan "toza" matnga endi doim bir xil, ishonchli kanal
     # havolasini qo'shamiz - buni AI'ga yozdirmaymiz, chunki u har safar boshqacha
@@ -865,8 +906,8 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str,
         logger.exception("AI rasm generatsiyasi muvaffaqiyatsiz - zaxira rasmga o'tiladi")
         info_bytes = _try_infographic(search_text)
         if info_bytes is not None:
-            return _add_logo_watermark(info_bytes), None
-        return _add_logo_watermark(infographic.render_infographic(rubrika, [])), None
+            return _add_logo_watermark(info_bytes), FALLBACK_IMAGE_REF
+        return _add_logo_watermark(infographic.render_infographic(rubrika, [])), FALLBACK_IMAGE_REF
 
 
 def diagnose() -> dict:

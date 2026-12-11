@@ -90,6 +90,7 @@ async def get_pool() -> asyncpg.Pool:
             max_size=5,
             init=_init_connection,
             max_inactive_connection_lifetime=_MAX_IDLE_SECONDS,
+            statement_cache_size=0,  # Supabase/Neon pooler (pgbouncer) bilan ham ishlashi uchun
             timeout=30,  # uxlab yotgan Neon uyg'onishi uchun yetarli vaqt
         )
         await _init_schema(pool)

@@ -28,3 +28,9 @@ AUTO_PUBLISH_DELAY_SECONDS = int(os.environ.get("AUTO_PUBLISH_DELAY_SECONDS", "3
 # buzilmaydi. Bepul kunlik limit: 100 so'rov/kun.
 GOOGLE_SEARCH_API_KEY = os.environ.get("GOOGLE_SEARCH_API_KEY", "")
 GOOGLE_CSE_ID = os.environ.get("GOOGLE_CSE_ID", "")
+
+# "Soha yangiliklari" rubrikasi: vergul bilan ajratilgan RSS manzillar (bo'sh bo'lsa,
+# news_service.DEFAULT_FEEDS ishlatiladi) va yangilikdagi suratni postga qo'yish
+# (0 - qo'ymaslik; surat o'rniga AI rasm ishlatiladi).
+NEWS_FEEDS = os.environ.get("NEWS_FEEDS", "")
+NEWS_USE_SOURCE_IMAGE = os.environ.get("NEWS_USE_SOURCE_IMAGE", "1") != "0"
