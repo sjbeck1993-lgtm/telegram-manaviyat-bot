@@ -31,6 +31,7 @@ GOOGLE_CSE_ID = os.environ.get("GOOGLE_CSE_ID", "")
 
 # "Soha yangiliklari" rubrikasi: vergul bilan ajratilgan RSS manzillar (bo'sh bo'lsa,
 # news_service.DEFAULT_FEEDS ishlatiladi) va yangilikdagi suratni postga qo'yish
-# (0 - qo'ymaslik; surat o'rniga AI rasm ishlatiladi).
+# (standart: o'chiq, chunki manba suratida boshqa nashr suvbelgisi bo'lishi va mualliflik
+# huquqi muammosi chiqishi mumkin; yoqish uchun NEWS_USE_SOURCE_IMAGE=1).
 NEWS_FEEDS = os.environ.get("NEWS_FEEDS", "")
-NEWS_USE_SOURCE_IMAGE = os.environ.get("NEWS_USE_SOURCE_IMAGE", "1") != "0"
+NEWS_USE_SOURCE_IMAGE = os.environ.get("NEWS_USE_SOURCE_IMAGE", "0") == "1"

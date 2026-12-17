@@ -88,3 +88,13 @@ AI rasm yaratib bo'lmasa (masalan Google hisobida mablag' tugasa), tayyorlangan 
 post kanalga O'ZI chiqmaydi: adminga ogohlantirish bilan yuboriladi, faqat "Tasdiqlash"
 bosilganda joylanadi. "Yangiqo'rg'on tarixidan" rubrikasi esa kitobdagi haqiqiy suratlarni
 aylantirib ishlatadi (hammasi ishlatilsa, eng eskisi qayta olinadi).
+
+
+## 9. Yangilik postlari xavfsizligi
+
+- Yangilik postlari **kanalga o'zi chiqmaydi**: adminga preview keladi, faqat «✅ Tasdiqlash» bosilganda joylanadi.
+- Postda manba nomi matn ichida («Gazeta.uz xabariga ko'ra») va oxirida (havola + sana) ko'rsatiladi.
+- Postdagi har bir raqam manba maqolada bo'lishi tekshiriladi; bo'lmasa AI qayta yozadi, 3 urinishda ham to'g'rilanmasa post chiqarilmaydi.
+- Siyosiy/partiyaviy mavzular (saylov, partiya, deputat, miting...) filtrda chiqarib tashlangan.
+- Manba nashrining rasmi standart bo'yicha ishlatilmaydi (suvbelgi/mualliflik huquqi). Yoqish: `NEWS_USE_SOURCE_IMAGE=1`.
+- Rasmiy manbalarni ustun qo'yish uchun Render'da `NEWS_FEEDS` ga ishlaydigan rasmiy RSS manzillarini qo'shing (ishlashini `/diag/<kod>` da tekshiring).

@@ -72,6 +72,9 @@ EXCLUDE_STEMS = [
     "yuk mashina", "yol-transport", "kokain", "geroin", "giyohvand", "suitsid", "ozini osdi",
     "kochmas mulk", "dollar", "kredit", "ipoteka", "valyuta", "soliq", "bitkoin", "kripto",
     "sanatoriy", "futbol", "chempionat", "bukmeker",
+    # Siyosiy / partiyaviy mavzular - rasmiy ma'naviyat kanali ularga aralashmasligi kerak.
+    "saylov", "partiya", "deputat", "miting", "norozilik", "sanksiya", "referendum", "muxolif",
+    "oppozitsiya", "diplomat", "parlament", "harbiy", "qurol", "armiya", "nato ", "mudofaa",
 ]
 
 
@@ -182,9 +185,20 @@ def _ref(link: str) -> str:
     return "news:" + hashlib.sha1(link.encode("utf-8")).hexdigest()[:16]
 
 
+# Tanilgan nashrlar uchun chiroyli nom; boshqalari uchun domen nomi ishlatiladi.
+_SOURCE_TITLES = {
+    "kun.uz": "Kun.uz", "daryo.uz": "Daryo.uz", "gazeta.uz": "Gazeta.uz", "uza.uz": "UzA",
+    "gov.uz": "Gov.uz", "xabar.uz": "Xabar.uz", "kununiz.uz": "Kununiz.uz", "norma.uz": "Norma.uz",
+}
+
+
 def _source_name(link: str) -> str:
     host = urlsplit(link).netloc.lower()
-    return host[4:] if host.startswith("www.") else host
+    host = host[4:] if host.startswith("www.") else host
+    for dom, title in _SOURCE_TITLES.items():
+        if host == dom or host.endswith("." + dom):
+            return title
+    return host
 
 
 def _fetch(url: str) -> bytes:
@@ -270,7 +284,7 @@ def pick_news(used_refs: set, now: "datetime | None" = None) -> dict:
         if len(text) < 120:  # mazmunsiz/juda qisqa - post yozishga yetmaydi
             continue
         image = None
-        if getattr(config, "NEWS_USE_SOURCE_IMAGE", True):
+        if getattr(config, "NEWS_USE_SOURCE_IMAGE", False):
             image = _download_image(item.get("image") or details["image"])
         return {**item, "text": text, "image_bytes": image}
     raise NoNewsError("Hozircha sohaga oid yangi yangilik topilmadi")
@@ -287,7 +301,29 @@ def format_context(news: dict) -> str:
 
 
 def source_line(news: dict) -> str:
-    return f'🔗 Manba: <a href="{html.escape(news["link"], quote=True)}">{html.escape(news["source"])}</a>'
+    """Postning oxiridagi manba qatori: nashr nomi (havola bilan) va maqola sanasi."""
+    date = news["published"].strftime("%d.%m.%Y") if news.get("published") else ""
+    suffix = f" ({date})" if date else ""
+    return (
+        f'🔗 Manba: <a href="{html.escape(news["link"], quote=True)}">'
+        f'{html.escape(news["source"])}</a>{suffix}'
+    )
+
+
+_NUM_SEP = re.compile(r"(?<=\d)[\s\u00a0\u202f](?=\d{3}(?!\d))")
+
+
+def _numbers(text: str) -> set:
+    """Matndagi 2 va undan ko'p xonali raqamlar ('1 000' -> '1000')."""
+    text = _NUM_SEP.sub("", text or "")
+    return {n for n in re.findall(r"\d+", text) if len(n) >= 2}
+
+
+def unsupported_numbers(post_text: str, article_text: str) -> list:
+    """Post matnidagi, lekin manba maqolada YO'Q raqamlar (AI o'zidan raqam to'qib qo'ymasin).
+    Soat/sana kabi qismlar ham tekshiriladi - maqolada bo'lmasa, admin ko'rib chiqsin."""
+    body = re.sub(r"<[^>]+>", " ", post_text or "")
+    return sorted(_numbers(body) - _numbers(article_text), key=int)
 
 
 def diagnose() -> dict:

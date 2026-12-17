@@ -123,13 +123,23 @@ FALLBACK_WARNING = (
 )
 
 
-def _publish_delay(image_ref: "str | None") -> int:
-    return HOLD_SECONDS if image_ref == gemini_service.FALLBACK_IMAGE_REF else config.AUTO_PUBLISH_DELAY_SECONDS
+NEWS_NOTICE = (
+    "📰 <b>Yangilik posti:</b> manba va raqamlarni tekshiring. Avto-nashr o'chiq - "
+    "«Tasdiqlash» bosganingizda chiqadi.\n\n"
+)
+
+
+def _publish_delay(image_ref: "str | None", rubrika: "str | None" = None) -> int:
+    # Yangilik postlari (xato yoki siyosiy xavf) va rasmsiz postlar kanalga O'ZI chiqmaydi.
+    if rubrika == gemini_service.NEWS_RUBRIKA or image_ref == gemini_service.FALLBACK_IMAGE_REF:
+        return HOLD_SECONDS
+    return config.AUTO_PUBLISH_DELAY_SECONDS
 
 
 def _preview_caption(data: dict, image_ref: "str | None") -> str:
     warning = FALLBACK_WARNING if image_ref == gemini_service.FALLBACK_IMAGE_REF else ""
-    return _safe_caption(f"{warning}<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}")
+    notice = NEWS_NOTICE if data["rubrika"] == gemini_service.NEWS_RUBRIKA else ""
+    return _safe_caption(f"{warning}{notice}<b>Rubrika:</b> {data['rubrika']}\n\n{data['post_text']}")
 
 
 async def _recent_posts_safe() -> list:
@@ -173,7 +183,7 @@ async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate
         image_prompt=data["image_prompt"],
         image_bytes=image_bytes,
         created_by=created_by,
-        delay_seconds=_publish_delay(image_ref),
+        delay_seconds=_publish_delay(image_ref, data["rubrika"]),
         source_ref=data.get("source_ref"),
         image_ref=image_ref,
     )
@@ -214,7 +224,7 @@ async def _regenerate_and_update(post_id: int):
         post_text=data["post_text"],
         image_prompt=data["image_prompt"],
         image_bytes=image_bytes,
-        delay_seconds=_publish_delay(image_ref),
+        delay_seconds=_publish_delay(image_ref, data["rubrika"]),
         source_ref=data.get("source_ref"),
         image_ref=image_ref,
     )

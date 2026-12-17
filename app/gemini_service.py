@@ -541,6 +541,10 @@ YANGILIK POSTI (MUHIM): yuqoridagi CONTEXT - haqiqiy yangilik maqolasi. Rubrika:
   AYNAN KO'CHIRMA, tartibi va ifodasini o'zgartir.
 - Faqat maqoladagi faktlardan foydalan. Sana, raqam, ism va lavozimni o'zgartirma, o'zingdan
   fakt qo'shma, o'z fikringni yoki baho berma - neytral, rasmiy-xabar ohangida yoz.
+- RAQAMLARNI maqolada qanday yozilgan bo'lsa, AYNAN SHUNDAY ko'chir. Maqolada yo'q raqamni,
+  foizni yoki sanani HECH QACHON yozma. Ishonching komil bo'lmagan raqamni umuman keltirma.
+- Siyosiy baho, siyosatchilarga munosabat yoki partiyaviy fikr bildirma. Maqolada bo'lmagan
+  "yaqin orada", "tez kunda" kabi va'dalarni yozma.
 - Sarlavhani 📰 bilan boshla, 2-3 qisqa abzats, eng muhim joylarni <b>qalin</b> qil.
 - Oxirida o'quvchini fikr bildirishga undaydigan bitta qisqa savol va 2-3 hashtag qo'y.
 - "Manba" qatorini O'ZING YOZMA - u keyin avtomatik qo'shiladi.
@@ -660,7 +664,10 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
         prompt = _build_prompt(idea_text, context_block, extra_facts, note, recent_block)
         contents = prompt
         if news is not None:
-            contents = prompt + NEWS_POST_INSTRUCTION
+            contents = prompt + NEWS_POST_INSTRUCTION + (
+                f"- Birinchi yoki ikkinchi gapda manbani ko'rsat: «{news['source']} xabariga ko'ra» "
+                f"yoki «{news['source']} yozishicha» (aynan shu nom bilan).\n"
+            )
         elif photo is not None:
             contents = [
                 types.Part.from_bytes(data=photo[0], mime_type="image/jpeg"),
@@ -675,6 +682,20 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
             ),
         )
         data = json.loads(response.text)
+
+        if news is not None:
+            bad_numbers = news_service.unsupported_numbers(data["post_text"], news["text"])
+            if bad_numbers:
+                if attempt == MAX_GENERATION_ATTEMPTS:
+                    raise RuntimeError(
+                        "Yangilik postidagi raqamlar manba maqolada tasdiqlanmadi: " + ", ".join(bad_numbers)
+                    )
+                logger.info("Yangilik postida manbada yo'q raqamlar: %s - qayta yoziladi", bad_numbers)
+                note = (
+                    f"MUHIM: oldingi variantdagi {', '.join(bad_numbers)} raqam(lar)i manba maqolada YO'Q. "
+                    f"Faqat maqolada bor raqamlarni aynan shunday yoz, qolganini olib tashla."
+                )
+                continue
 
         repeated_quotes = _quote_keys(data["post_text"]) & used_quote_keys
         if repeated_quotes:
