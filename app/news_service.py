@@ -274,9 +274,33 @@ def _download_image(url: str) -> "bytes | None":
         return None
 
 
-def pick_news(used_refs: set, now: "datetime | None" = None) -> dict:
+_SOURCE_RE = re.compile(r'Manba: <a href="[^"]*">([^<]+)</a>')
+
+
+def recent_sources(posts: list) -> list:
+    """Oxirgi yangilik postlarining manba nomlari (eng yangisi birinchi)."""
+    out = []
+    for p in posts or []:
+        m = _SOURCE_RE.search(p.get("post_text") or "")
+        if m and p.get("rubrika") == "Soha yangiliklari":
+            out.append(html.unescape(m.group(1)))
+    return out
+
+
+def rotate_sources(candidates: list, recent: "list | None") -> list:
+    """Manbalarni navbat bilan ishlatadi: avval hali ishlatilmagan, keyin eng uzoq vaqt
+    ishlatilmagan nashr; har bir nashr ichida eng mos yangilik birinchi turadi."""
+    recent = recent or []
+
+    def staleness(source: str) -> int:
+        return recent.index(source) if source in recent else len(recent) + 1  # katta = uzoq ishlatilmagan
+
+    return sorted(candidates, key=lambda i: -staleness(i["source"]))  # barqaror saralash
+
+
+def pick_news(used_refs: set, now: "datetime | None" = None, recent: "list | None" = None) -> dict:
     """Hali ishlatilmagan eng mos yangilikni qaytaradi yoki NoNewsError ko'taradi."""
-    for item in fetch_candidates(now):
+    for item in rotate_sources(fetch_candidates(now), recent):
         if item["ref"] in used_refs:
             continue
         details = _article_details(item["link"])
@@ -334,4 +358,11 @@ def diagnose() -> dict:
             report[url] = f"ok, {len(parse_feed(_fetch(url)))} ta yozuv"
         except Exception as e:
             report[url] = f"XATO: {e!r}"
+    try:  # qaysi nashrdan nechta SOHAGA MOS yangilik bor (filtrdan o'tgani)
+        counts = {}
+        for item in fetch_candidates():
+            counts[item["source"]] = counts.get(item["source"], 0) + 1
+        report["mos_yangiliklar_soni"] = counts or "hozircha yo'q"
+    except Exception as e:
+        report["mos_yangiliklar_soni"] = f"XATO: {e!r}"
     return report

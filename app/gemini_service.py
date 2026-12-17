@@ -628,7 +628,7 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
     photo = None
     news = None
     if (rubrika_hint or _detect_rubrika(idea_text)) == NEWS_RUBRIKA:
-        news = news_service.pick_news(used_refs)  # topilmasa NoNewsError
+        news = news_service.pick_news(used_refs, recent=news_service.recent_sources(recent_posts))  # topilmasa NoNewsError
         rubrika_hint = NEWS_RUBRIKA
     elif _wants_book_photo(idea_text, rubrika_hint):
         recent_order = [p["image_ref"] for p in recent_posts if p.get("image_ref")]
