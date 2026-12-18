@@ -1038,7 +1038,7 @@ def _try_infographic(search_text: str) -> "bytes | None":
  
  
 # AI rasm pulli: bu rubrikalarga AI o'rniga dasturiy chizilgan matnli karta qo'yiladi (xarajat 0).
-TEXT_CARD_RUBRIKAS = {"Iqtibos", "Viktorina", "Tun"}
+TEXT_CARD_RUBRIKAS = {"Iqtibos", "Viktorina"}
 
 
 def _make_text_card(rubrika: str, post_text: str) -> "bytes | None":

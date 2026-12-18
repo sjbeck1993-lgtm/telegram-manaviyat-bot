@@ -22,8 +22,7 @@ TRIGGER_WINDOW_MINUTES = 20
 # Har bir rubrika uchun bir nechta variant - har safar bittasi (oxirgi
 # ishlatilganidan boshqasi) tasodifiy tanlanadi, shunda bir xil mavzu har kuni
 # aynan bir xil ko'rinishda takrorlanib qolmaydi.
-# Xarajatni kamaytirish uchun kuniga aynan 5 ta post: Tong, Yangilik, Tarix (Dush/Chor/Juma) yoki
-# Iqtibos (qolgan kunlar), Bilasizmi, Viktorina.
+# Kuniga aynan 4 ta post: Tong, Yangilik, Tarix (Dush/Chor/Juma) yoki Iqtibos (qolgan kunlar), Tun.
 SCHEDULE = [
     {
         "rubrika": "Tong",
@@ -65,22 +64,13 @@ SCHEDULE = [
         ],
     },
     {
-        "rubrika": "Bilasizmi",
-        "time": time(16, 57),
+        "rubrika": "Tun",
+        "time": time(20, 47),
         "days": None,
         "ideas": [
-            "'Bilasizmi' rubrikasi uchun matematika yoki fan sohasidagi qiziqarli fakt haqida post tayyorla.",
-            "'Bilasizmi' rubrikasi uchun O'zbekiston tarixi yoki madaniyati haqida kam ma'lum fakt tayyorla.",
-            "'Bilasizmi' rubrikasi uchun umumbashariy bilim sohasidan qiziqarli fakt tanlab post tayyorla.",
-        ],
-    },
-    {
-        "rubrika": "Viktorina",
-        "time": time(18, 57),
-        "days": None,
-        "ideas": [
-            "3 ta savoldan iborat, mahalliy tarix mavzusidagi viktorina post tayyorla (javoblar <tg-spoiler> ichida postning o'zida).",
-            "3 ta savoldan iborat, umumiy bilim mavzusidagi viktorina post tayyorla (javoblar <tg-spoiler> ichida postning o'zida).",
+            "Kun yakuni uchun tinchlantiruvchi, minnatdorchilik mavzusidagi 'Xayrli tun' posti tayyorla.",
+            "Ertangi kunga tayyorgarlik va ijobiy fikrlash haqida qisqa tun posti tayyorla.",
+            "Kun davomida qilingan yaxshi ishlar va oila qadri haqida iliq 'Xayrli tun' posti tayyorla.",
         ],
     },
 ]
