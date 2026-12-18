@@ -1,5 +1,6 @@
 import base64
 import concurrent.futures
+import html
 import json
 import logging
 import re
@@ -546,7 +547,7 @@ YANGILIK POSTI (MUHIM): yuqoridagi CONTEXT - haqiqiy yangilik maqolasi. Rubrika:
 - Siyosiy baho, siyosatchilarga munosabat yoki partiyaviy fikr bildirma. Maqolada bo'lmagan
   "yaqin orada", "tez kunda" kabi va'dalarni yozma.
 - Sarlavhani 📰 bilan boshla, 2-3 qisqa abzats, eng muhim joylarni <b>qalin</b> qil.
-- Oxirida o'quvchini fikr bildirishga undaydigan bitta qisqa savol va 2-3 hashtag qo'y.
+- Oxirida 2-3 hashtag qo'y. Kanalda izoh (comment) YO'Q: "izohda yozing", "fikringizni qoldiring" deb so'rama.
 - "Manba" qatorini O'ZING YOZMA - u keyin avtomatik qo'shiladi.
 - Post matni (hashtaglar bilan) 650 belgidan OSHMASIN.
 - image_prompt maydoniga yangilik mavzusiga mos, odam yuzi yaqin planda bo'lmagan, matnsiz
@@ -635,7 +636,11 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
         photo = pick_history_photo(used_image_refs or set(), recent_order)
         if photo is None:
             logger.info("Tarixiy kitob suratlari topilmadi - matnli post yoziladi")
+    news_limit = 0
     if news is not None:
+        # Manba qatori va kanal havolasi postning oxirida turadi - ular qirqilib ketmasligi uchun
+        # asosiy matnga (HTML teglari bilan) beriladigan joy oldindan hisoblanadi.
+        news_limit = MAX_TOTAL_CAPTION_LEN - _cta_len() - len(news_service.source_line(news)) - 2
         context_block = news_service.format_context(news)
         source_ref, source_page = news["ref"], None
         extra_facts = ""
@@ -667,6 +672,8 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
             contents = prompt + NEWS_POST_INSTRUCTION + (
                 f"- Birinchi yoki ikkinchi gapda manbani ko'rsat: «{news['source']} xabariga ko'ra» "
                 f"yoki «{news['source']} yozishicha» (aynan shu nom bilan).\n"
+                f"- QAT'IY CHEKLOV: post matni HTML teglari va hashtaglar bilan birga {news_limit} "
+                f"belgidan OSHMASIN (yuqoridagi 650 o'rniga shu chegara amal qiladi).\n"
             )
         elif photo is not None:
             contents = [
@@ -684,7 +691,9 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
         data = json.loads(response.text)
 
         if news is not None:
-            bad_numbers = news_service.unsupported_numbers(data["post_text"], news["text"])
+            # Sarlavhadagi raqam ham manbaning o'zi (ba'zi saytlarda sana faqat sarlavhada bo'ladi).
+            source_text = f"{news.get('title', '')} {news.get('summary', '')} {news['text']}"
+            bad_numbers = news_service.unsupported_numbers(data["post_text"], source_text)
             if bad_numbers:
                 if attempt == MAX_GENERATION_ATTEMPTS:
                     raise RuntimeError(
@@ -696,6 +705,16 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
                     f"Faqat maqolada bor raqamlarni aynan shunday yoz, qolganini olib tashla."
                 )
                 continue
+            if len(data["post_text"]) > news_limit:
+                if attempt < MAX_GENERATION_ATTEMPTS:
+                    logger.info("Yangilik posti uzun (%d > %d) - qisqartirib qayta yoziladi", len(data["post_text"]), news_limit)
+                    note = (
+                        f"MUHIM: oldingi variant juda uzun ({len(data['post_text'])} belgi). "
+                        f"HTML teglari va hashtaglar bilan birga {news_limit} belgidan OSHMASIN: "
+                        f"faqat eng muhim faktlarni qoldir."
+                    )
+                    continue
+                data["post_text"] = _trim_html(data["post_text"], news_limit)
 
         repeated_quotes = _quote_keys(data["post_text"]) & used_quote_keys
         if repeated_quotes:
@@ -784,6 +803,29 @@ def generate_post(idea_text: str, regenerate_note: str = "", rubrika_hint: "str 
 MAX_TOTAL_CAPTION_LEN = 900
  
  
+def _cta_len() -> int:
+    """Postga qo'shiladigan kanal havolasi (CTA) uzunligi."""
+    return len(_append_channel_cta(""))
+
+
+def _trim_html(text: str, limit: int) -> str:
+    """Matnni abzats yoki gap chegarasida qisqartiradi va ochiq teglarni yopadi."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    for sep in ("\n\n", ". ", "! ", "? "):
+        i = cut.rfind(sep)
+        if i >= limit * 0.5:
+            cut = cut[: i + (0 if sep == "\n\n" else 1)]
+            break
+    cut = cut.rstrip()
+    for tag in ("tg-spoiler", "blockquote", "b"):
+        opens, closes = cut.count(f"<{tag}>"), cut.count(f"</{tag}>")
+        if opens > closes:
+            cut += f"</{tag}>" * (opens - closes)
+    return cut
+
+
 def _append_channel_cta(post_text: str) -> str:
     """Post matni oxiriga doimiy, ishonchli kanal havolasini qo'shadi.
  
@@ -804,7 +846,7 @@ def _append_channel_cta(post_text: str) -> str:
     if len(post_text) > max_body_len:
         post_text = post_text[:max_body_len].rstrip()
         # HTML teglari (<b>, <blockquote>) yarim qirqilib qolmasligi uchun yopamiz
-        for tag in ("blockquote", "b"):
+        for tag in ("tg-spoiler", "blockquote", "b"):
             opens = post_text.count(f"<{tag}>")
             closes = post_text.count(f"</{tag}>")
             if opens > closes:
@@ -995,6 +1037,38 @@ def _try_infographic(search_text: str) -> "bytes | None":
         return None
  
  
+# AI rasm pulli: bu rubrikalarga AI o'rniga dasturiy chizilgan matnli karta qo'yiladi (xarajat 0).
+TEXT_CARD_RUBRIKAS = {"Iqtibos", "Viktorina", "Tun"}
+
+
+def _make_text_card(rubrika: str, post_text: str) -> "bytes | None":
+    """Iqtibos uchun iqtibosning o'zi, Viktorina uchun sarlavhali karta. Xato bo'lsa None."""
+    try:
+        if rubrika == "Viktorina":
+            return infographic.render_title_card("Viktorina", "Javoblar postning ichida")
+        if rubrika == "Iqtibos":
+            m = re.search(r"<blockquote[^>]*>(.*?)</blockquote>", post_text, re.S | re.I)
+            if m:
+                quote = re.sub(r"<[^>]+>", " ", m.group(1))
+                rest = post_text[m.end():]
+            else:
+                paragraphs = [re.sub(r"<[^>]+>", " ", x) for x in post_text.split("\n\n")]
+                paragraphs = [x for x in paragraphs if x.strip()]
+                quote = max(paragraphs[:4], key=len) if paragraphs else ""
+                rest = ""
+            quote = html.unescape(re.sub(r"\s+", " ", quote)).strip().strip("\u201c\u201d\"«»")
+            if len(quote) < 15:
+                return None
+            author = ""
+            am = re.search(r"[\u2014\u2013-]\s*([^\n<]{3,70})", rest or post_text[-300:])
+            if am:
+                author = html.unescape(re.sub(r"<[^>]+>", "", am.group(1))).strip(" .")
+            return infographic.render_quote_card(quote[:420], author)
+    except Exception:
+        logger.warning("Matnli karta chizilmadi - AI rasmga o'tiladi", exc_info=True)
+    return None
+
+
 def get_post_image(rubrika: str, search_text: str, image_prompt: str,
                    source_page: "int | None" = None,
                    used_image_refs: "set | None" = None) -> "tuple[bytes, str | None]":
@@ -1007,6 +1081,11 @@ def get_post_image(rubrika: str, search_text: str, image_prompt: str,
       5) oxirida - AI orqali tematik rasm.
     Yaqinda ishlatilgan rasmlar qayta tanlanmaydi (used_image_refs)."""
     used = used_image_refs or set()
+    if rubrika in TEXT_CARD_RUBRIKAS:
+        card = _make_text_card(rubrika, search_text)
+        if card is not None:
+            logger.info("'%s' rubrikasi uchun matnli karta chizildi (AI rasm ishlatilmadi)", rubrika)
+            return _add_logo_watermark(card), None
     if rubrika in REAL_PHOTO_RUBRIKALAR:
         # Kitobdagi surat faqat post MAVZUSI (hashtag yoki sarlavhadagi atoqli
         # ot, masalan "Nanay") surat turgan sahifada tilga olingan bo'lsa olinadi.

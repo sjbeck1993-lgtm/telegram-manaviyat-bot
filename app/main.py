@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import logging
+import time
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, HTTPException
@@ -57,12 +58,24 @@ def _safe_caption(text: str) -> str:
     # birining o'rtasiga to'g'ri kelib qolsa, Telegram "can't parse entities"
     # xatosi bilan butun postni rad etadi - shuning uchun ochiq qolgan
     # teglarni avtomatik yopib qo'yamiz.
-    for tag in ("blockquote", "b"):
+    for tag in ("tg-spoiler", "blockquote", "b"):
         opens = trimmed.count(f"<{tag}>")
         closes = trimmed.count(f"</{tag}>")
         if opens > closes:
             trimmed += f"</{tag}>" * (opens - closes)
     return trimmed
+
+
+# 402 (hisobda mablag' yo'q): har rejadagi post uchun qayta urinib, xabar yuboraverish o'rniga
+# 3 soat jim turamiz va kuniga faqat BIR marta ogohlantiramiz.
+PAYMENT_PAUSE_SECONDS = 3 * 3600
+_payment_blocked_until = 0.0
+_payment_notified_on = None
+
+
+def _is_payment_error(e: Exception) -> bool:
+    text = str(e)
+    return "402" in text or "credits are depleted" in text or "PaymentRequired" in text
 
 
 def _friendly_error_message(e: Exception) -> str:
@@ -124,8 +137,7 @@ FALLBACK_WARNING = (
 
 
 NEWS_NOTICE = (
-    "📰 <b>Yangilik posti:</b> manba va raqamlarni tekshiring. Avto-nashr o'chiq - "
-    "«Tasdiqlash» bosganingizda chiqadi.\n\n"
+    "📰 Manba va raqamlarni tekshiring. Avto-nashr o'chiq.\n\n"
 )
 
 
@@ -200,6 +212,8 @@ async def _generate_and_send_preview(idea_text: str, created_by: int, regenerate
         except Exception as e:
             logger.error("Admin %s ga yuborishda xatolik: %s", admin_id, e)
     await db.set_admin_message_ids(post_id, message_ids)
+    global _payment_blocked_until
+    _payment_blocked_until = 0.0  # post yaratildi - demak, hisob ishlayapti
 
 
 async def _regenerate_and_update(post_id: int):
@@ -268,7 +282,7 @@ async def _publish_post(post, note_prefix: str) -> bool:
         return False
 
 
-SCHEDULED_POST_ATTEMPTS = 3
+SCHEDULED_POST_ATTEMPTS = 2  # har bir urinish pulli: 3 emas, 2 ta
 SCHEDULED_POST_RETRY_SECONDS = 10 * 60
 
 
@@ -277,6 +291,10 @@ async def _run_scheduled_post(entry: dict):
     (admin qo'lda yozgandagi bilan bir xil) pipeline orqali post tayyorlaydi -
     ya'ni bu ham adminlarga Bekor qilish/Qayta yaratish tugmalari bilan
     preview sifatida yuboriladi va 1 soatdan keyin avtomatik joylanadi."""
+    global _payment_blocked_until, _payment_notified_on
+    if time.time() < _payment_blocked_until:
+        logger.info("Rejadagi '%s' posti o'tkazib yuborildi: hisobda mablag' yo'q (402) pauzasi", entry["rubrika"])
+        return
     recent = await db.get_recent_idea_texts(entry["rubrika"], limit=5)
     idea_text = scheduler.pick_idea(entry, recent)
     created_by = config.ADMIN_IDS[0] if config.ADMIN_IDS else 0
@@ -307,9 +325,17 @@ async def _run_scheduled_post(entry: dict):
             )
             if gemini_service._is_daily_quota_error(e):
                 break  # kunlik limit tugagan - 10 daqiqadan keyin ham o'zgarmaydi
+            if _is_payment_error(e):
+                _payment_blocked_until = time.time() + PAYMENT_PAUSE_SECONDS
+                break  # pul bo'lmaguncha qayta urinish befoyda va har urinish xabar/so'rov
             if attempt < SCHEDULED_POST_ATTEMPTS:
                 await asyncio.sleep(SCHEDULED_POST_RETRY_SECONDS)
     error_text = _friendly_error_message(last_error)
+    if _is_payment_error(last_error):
+        today = datetime.now(timezone.utc).date()
+        if _payment_notified_on == today:
+            return  # bugun allaqachon ogohlantirilgan
+        _payment_notified_on = today
     for admin_id in config.ADMIN_IDS:
         try:
             await telegram_service.send_message(

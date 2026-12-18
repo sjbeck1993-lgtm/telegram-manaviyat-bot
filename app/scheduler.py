@@ -22,6 +22,8 @@ TRIGGER_WINDOW_MINUTES = 20
 # Har bir rubrika uchun bir nechta variant - har safar bittasi (oxirgi
 # ishlatilganidan boshqasi) tasodifiy tanlanadi, shunda bir xil mavzu har kuni
 # aynan bir xil ko'rinishda takrorlanib qolmaydi.
+# Xarajatni kamaytirish uchun kuniga aynan 5 ta post: Tong, Yangilik, Tarix (Dush/Chor/Juma) yoki
+# Iqtibos (qolgan kunlar), Bilasizmi, Viktorina.
 SCHEDULE = [
     {
         "rubrika": "Tong",
@@ -36,7 +38,7 @@ SCHEDULE = [
     {
         "rubrika": "Iqtibos",
         "time": time(7, 57),
-        "days": None,
+        "days": {1, 3, 5, 6},  # Seshanba, Payshanba, Shanba, Yakshanba (Dush/Chor/Jumada - "Tarix" posti)
         "ideas": [
             "Yo'lda o'qish uchun mashhur mutafakkirdan ishonchli, ma'noli iqtibos post tayyorla.",
             "Mehnat va bilim ahamiyati haqida ibratli iqtibos post tayyorla.",
@@ -77,17 +79,8 @@ SCHEDULE = [
         "time": time(18, 57),
         "days": None,
         "ideas": [
-            "3 ta savoldan iborat, mahalliy tarix mavzusidagi viktorina post tayyorla.",
-            "3 ta savoldan iborat, umumiy bilim mavzusidagi viktorina post tayyorla.",
-        ],
-    },
-    {
-        "rubrika": "Tun",
-        "time": time(20, 47),
-        "days": None,
-        "ideas": [
-            "Kun yakuni uchun tinchlantiruvchi, minnatdorchilik mavzusidagi 'Xayrli tun' posti tayyorla.",
-            "Ertangi kunga tayyorgarlik va ijobiy fikrlash haqida qisqa tun posti tayyorla.",
+            "3 ta savoldan iborat, mahalliy tarix mavzusidagi viktorina post tayyorla (javoblar <tg-spoiler> ichida postning o'zida).",
+            "3 ta savoldan iborat, umumiy bilim mavzusidagi viktorina post tayyorla (javoblar <tg-spoiler> ichida postning o'zida).",
         ],
     },
 ]

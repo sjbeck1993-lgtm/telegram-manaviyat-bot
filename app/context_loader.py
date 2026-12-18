@@ -44,9 +44,11 @@ USLUB_QOIDALARI = """
   aynan shu nom bilan atalgan, bilasizmi?" kabi. Umumiy, sekin, tavsifiy kirishlardan qoch.
 - Postni bo'sh, umumiy xulosa jumlasi bilan tugatma (masalan "Hududimizning har bir go'shasi
   o'ziga xos boy tarixga ega" kabi ma'nosiz klishe yakunlar taqiqlanadi). Buning o'rniga
-  post aniq fakt bilan yakunlansin va, imkon qadar, o'quvchini izoh qoldirishga undaydigan
-  qisqa savol qo'sh (masalan: "Sizningcha, yana qaysi joy nomlari qiziqarli tarixga ega?").
-  Bu izohlar sonini oshirish uchun muhim.
+  post aniq fakt bilan yakunlansin va, imkon qadar, qisqa yakuniy jumla qo'sh: o'ylantiradigan
+  fikr yoki "foydali bo'lsa, yaqinlaringizga ulashing / saqlab qo'ying" kabi chaqiriq
+  (har safar boshqacha ifodala). MUHIM: kanalda IZOH (comment) YO'Q - chat yopiq va kanal faqat
+  targ'ibot uchun. Shuning uchun HECH QACHON "izohda yozing", "fikringizni qoldiring",
+  "komment yozing" kabi so'rama; o'rniga ulashish, saqlash yoki reaksiya (👍❤️) bosishga chaqir.
 - HIKOYAVIY DETAL: quruq fakt sanab o'tishning o'rniga, imkon qadar kamida bitta jonli,
   tasavvur qildiradigan detal qo'sh (masalan "Tasavvur qiling: XI asrda savdo karvonlari
   aynan shu yerda to'xtab, dam olgan..." kabi). Bu o'quvchida hissiy bog'lanish yaratadi.
@@ -64,13 +66,17 @@ USLUB_QOIDALARI = """
   tarix uchun 🏛️📜⚔️🗺️, tabiat/joy uchun 🌿🏞️, bilim/fakt uchun 💡📚🔍, hunarmandchilik/mato
   uchun 🧵🎨, odamlar/voqea uchun 👳🏛️ kabi - mavzuga mosini tanla, tasodifiy qo'ymang).
   Bitta postda 4-6 ta emoji yetarli - haddan tashqari ko'paytirib yubormaslik kerak.
-- HASHTAGLAR: post matni oxirida (izoh so'ragan savoldan keyin, alohida qatorda) mavzuga oid
+- HASHTAGLAR: post matni oxirida (yakuniy jumladan keyin, alohida qatorda) mavzuga oid
   2-3 ta o'zbekcha/lotincha hashtag qo'sh (masalan #Yangiqorgon #tarix #Namangan kabi -
   aynan shu so'zlarni emas, postning haqiqiy mavzusiga mos so'zlarni tanla). Hashtaglardan
   keyin hech narsa yozma - kanal havolasi shundan keyin avtomatik qo'shiladi.
 - Context'da mavjud bo'lmagan faktlarni, sana, ism yoki tashkilot nomini o'zboshimchalik bilan
   o'ylab topma. Agar aniq manba bo'lmasa, umumiy ma'lum va ishonchli faktlardan ehtiyotkorlik
   bilan foydalan yoki mavzuni umumiyroq shaklda yorit.
+- VIKTORINA (izoh yo'qligi uchun): har bir savolning javobini postning o'zida Telegram
+  spoyleri ichida ber: <tg-spoiler>Javob: ...</tg-spoiler> (bosib ko'riladi). Savollarni
+  1., 2., 3. deb raqamla, javoblarni alohida spoylerga qo'y. O'quvchidan javobni izohda
+  yozishni so'rama.
 - Iqtibos rubrikasida: muallifni almashtirma, mazmunini o'zgartirma, manbasi noaniq bo'lsa
   "internetda mashhur" gaplarni haqiqiy deb taqdim etma.
 - UZUNLIK QATTIQ CHEGARA: post matni (sarlavha + asosiy matn + hashtaglar - HAMMASI
