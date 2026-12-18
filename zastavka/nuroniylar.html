@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<title>3 авлод учрашуви — LED заставка</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#000;overflow:hidden}
+#stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform-origin:center;
+ font-family:"Georgia","Times New Roman",serif;color:#fff;
+ background:radial-gradient(ellipse at 50% 35%,#0f4a3c 0%,#0a2f2b 45%,#051a1a 100%);overflow:hidden}
+.pattern{position:absolute;inset:0;opacity:.07;
+ background-image:repeating-conic-gradient(from 0deg at 50% 50%,#e8c36a 0 5deg,transparent 5deg 10deg);
+ mask-image:radial-gradient(circle at 50% 50%,#000 0,transparent 70%);animation:spin 120s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.frame{position:absolute;inset:34px;border:3px solid #d9b25a;border-radius:6px}
+.frame::after{content:"";position:absolute;inset:12px;border:1px solid rgba(217,178,90,.5)}
+.badge{position:absolute;top:92px;left:0;right:0;text-align:center;font-family:Arial,sans-serif;font-weight:700;
+ letter-spacing:10px;font-size:34px;color:#e8c36a}
+.badge span{display:inline-block;padding:12px 44px;border:2px solid #e8c36a;border-radius:50px;background:rgba(0,0,0,.25)}
+h1{position:absolute;top:190px;left:120px;right:120px;text-align:center;font-size:92px;line-height:1.18;font-weight:700;
+ color:#f7e2a3;text-shadow:0 4px 24px rgba(0,0,0,.6);animation:fade 1.6s ease both}
+.sep{position:absolute;top:455px;left:50%;width:360px;height:4px;margin-left:-180px;
+ background:linear-gradient(90deg,transparent,#e8c36a,transparent)}
+.sep::after{content:"◆";position:absolute;left:50%;top:-18px;margin-left:-10px;color:#e8c36a;font-size:26px}
+p.q{position:absolute;top:500px;left:170px;right:170px;text-align:center;font-size:56px;line-height:1.35;color:#fff;
+ font-style:italic;animation:fade 2.4s ease both}
+svg{position:absolute;bottom:125px;left:50%;margin-left:-330px;width:660px;height:230px;animation:fade 3s ease both}
+.org{position:absolute;bottom:52px;left:0;right:0;text-align:center;font-family:Arial,sans-serif;font-size:26px;
+ letter-spacing:2px;color:rgba(255,255,255,.75)}
+@keyframes fade{from{opacity:0;transform:translateY(24px)}to{opacity:1;transform:none}}
+.glow{animation:glow 5s ease-in-out infinite alternate}
+@keyframes glow{from{filter:drop-shadow(0 0 4px #e8c36a)}to{filter:drop-shadow(0 0 22px #e8c36a)}}
+</style>
+</head>
+<body>
+<div id="stage">
+ <div class="pattern"></div>
+ <div class="frame"></div>
+ <div class="badge"><span>3 АВЛОД УЧРАШУВИ</span></div>
+ <h1>Нуронийлар – ёшлар тарбияси ва эзгу қадриятларнинг тарғиботчиси</h1>
+ <div class="sep"></div>
+ <p class="q">“Ёш авлодимизни баркамол, эл-юрт учун фидоий инсонлар қилиб тарбиялашда биз муҳтарам нуронийларимизга таянамиз”</p>
+ <svg class="glow" viewBox="0 0 660 230" fill="#e8c36a">
+  <!-- bobo -->
+  <circle cx="150" cy="40" r="26"/><path d="M110 210V100q0-34 40-34t40 34v110z"/><rect x="208" y="90" width="9" height="120" rx="4"/>
+  <path d="M120 40q30-34 60 0q-10-12-30-12t-30 12z" fill="#0a2f2b" opacity=".35"/>
+  <!-- ota -->
+  <circle cx="330" cy="56" r="26"/><path d="M285 210V118q0-34 45-34t45 34v92z"/>
+  <!-- bola -->
+  <circle cx="500" cy="118" r="20"/><path d="M468 210v-48q0-26 32-26t32 26v48z"/>
+  <!-- qo'llar -->
+  <path d="M385 130q40 5 80 40" stroke="#e8c36a" stroke-width="12" fill="none" stroke-linecap="round"/>
+  <path d="M275 130q-30 10-60 30" stroke="#e8c36a" stroke-width="12" fill="none" stroke-linecap="round"/>
+ </svg>
+ <div class="org">Республика Маънавият ва маърифат маркази Янгиқўрғон туман бўлинмаси</div>
+</div>
+<script>
+function fit(){var s=Math.min(innerWidth/1920,innerHeight/1080);document.getElementById('stage').style.transform='translate(-50%,-50%) scale('+s+')'}
+fit();addEventListener('resize',fit);
+addEventListener('click',()=>document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen());
+</script>
+</body>
+</html>
