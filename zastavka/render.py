@@ -6,7 +6,7 @@ FD='/usr/share/fonts/truetype/dejavu/'
 def fit(lines,fontfile,maxw,cap):
     s=cap
     while s>30:
-        f=ImageFont.truetype(FD+fontfile,s)
+        f=ImageFont.truetype(fontfile,s)
         if max(f.getlength(l) for l in lines)<=maxw: return f
         s-=2
     return f
@@ -20,15 +20,17 @@ def line_layers(lines,font,cy,lh):
     return out
 A_lines=["Нуронийлар – ёшлар тарбияси","ва эзгу қадриятларнинг","тарғиботчиси"]
 B_lines=["“Ёш авлодимизни баркамол, эл-юрт учун","фидоий инсонлар қилиб тарбиялашда","биз муҳтарам нуронийларимизга таянамиз”"]
-fa=fit(A_lines,'DejaVuSerif-Bold.ttf',1640,120)
-fb=fit(B_lines,'DejaVuSerif-Bold.ttf',1640,78)
-LA=line_layers(A_lines,fa,560,fa.size*1.32)
-LB=line_layers(B_lines,fb,560,fb.size*1.5)
+FD2='/home/user/telegram-manaviyat-bot/zastavka/'
+fa=fit(A_lines,FD2+'cormorant-garamond-700-normal.ttf',1560,170)
+fb=fit(B_lines,FD2+'cormorant-garamond-600-italic.ttf',1560,100)
+LA=line_layers(A_lines,fa,560,fa.size*1.18)
+LB=line_layers(B_lines,fb,560,fb.size*1.38)
 # header
-hf=ImageFont.truetype(FD+'DejaVuSans-Bold.ttf',40)
+hf=ImageFont.truetype(FD2+'cormorant-garamond-700-normal.ttf',46)
 hm=Image.new('L',(W,H),0);d=ImageDraw.Draw(hm)
-ht="3  А В Л О Д   У Ч Р А Ш У В И";w=hf.getlength(ht)
-d.text(((W-w)/2,118),ht,font=hf,fill=255)
+ht="А В Л О Д   У Ч Р А Ш У В И";nf=ImageFont.truetype(FD+"DejaVuSerif-Bold.ttf",40)
+w3=nf.getlength("3")+34;w=hf.getlength(ht)+w3
+x0=(W-w)/2;d.text((x0,121),"3",font=nf,fill=255);d.text((x0+w3,118),ht,font=hf,fill=255)
 d.rectangle([(W-w)/2-250,142,(W-w)/2-40,144],fill=255);d.rectangle([(W+w)/2+40,142,(W+w)/2+250,144],fill=255)
 HM=np.asarray(hm,dtype=np.float32)/255
 # bottom line
@@ -48,6 +50,7 @@ def field(gw,gh):return rng.random((gh,gw)).astype(np.float32)
 fogs=[(field(8,5),field(8,5),0.9),(field(14,8),field(14,8),1.3),(field(24,14),field(24,14),1.9)]
 # rays (low res)
 rw,rh=480,270
+SX,SY=np.meshgrid(np.linspace(0,3.2,480,dtype=np.float32),np.linspace(0,1.8,270,dtype=np.float32))
 px=np.linspace(0,W,rw)[None,:];py=np.linspace(0,H,rh)[:,None]
 sx,sy=1560,-260
 ang=np.arctan2(py-sy,px-sx);dist=np.hypot(px-sx,py-sy)
@@ -65,21 +68,29 @@ def scene_alpha(t):
     return a,b
 def render(t):
     img=base.copy()
-    # fog
-    fog=np.zeros((H,W),np.float32)
-    for k,(f1,f2,sp) in enumerate(fogs):
-        m=(f1*(0.5+0.5*math.sin(t*0.35*sp+k))+f2*(0.5+0.5*math.cos(t*0.27*sp+k*2)))
-        m=cv2.resize(m,(W,H),interpolation=cv2.INTER_CUBIC)
-        fog+=m*(0.55/len(fogs))*[1.2,1,.7][k]
-    fog=np.clip(fog-0.18,0,1)
-    img+=fog[...,None]*np.array([30,92,76],np.float32)*1.1
+    # silk
+    sw,sh=480,270
+    X=SX;Y=SY
+    wx=X+0.35*np.sin(Y*2.1+t*0.22)+0.2*np.sin(Y*4.3-t*0.17)
+    wy=Y+0.30*np.sin(X*1.7-t*0.19)
+    h=(np.sin(wx*3.1+wy*1.3+t*0.35)*1.0+np.sin(wx*5.7-wy*2.2-t*0.28)*0.55+np.sin(wy*4.1+wx*1.1+t*0.21)*0.5+np.sin(wx*1.4+t*0.12)*0.9)
+    gy,gx=np.gradient(h)
+    nx=-gx*6.5;ny=-gy*6.5;nz=np.ones_like(h);nl=np.sqrt(nx*nx+ny*ny+1)
+    L=np.array([-0.55,-0.6,0.58]);L/=np.linalg.norm(L)
+    dif=np.clip((nx*L[0]+ny*L[1]+L[2])/nl,0,1)
+    hv=np.array([0,0,1.0]);Hh=L+hv;Hh/=np.linalg.norm(Hh)
+    spec=np.clip((nx*Hh[0]+ny*Hh[1]+Hh[2])/nl,0,1)**38
+    c0=np.array([3,18,19],np.float32);c1=np.array([14,92,76],np.float32);c2=np.array([255,214,120],np.float32)
+    silkc=c0+dif[...,None]**1.6*(c1-c0)*2.4+spec[...,None]*c2*0.9
+    silkc=cv2.resize(silkc.astype(np.float32),(W,H),interpolation=cv2.INTER_CUBIC)
+    img=silkc*0.9+base*0.1
     # rays
     r=np.zeros((rh,rw),np.float32)
     for i,(fq,ph,sp) in enumerate([(9,0,.18),(17,1.7,-.12),(31,3.1,.09),(5,.4,.07)]):
         r+=np.maximum(0,np.sin(ang*fq+ph+t*sp*2))**3*(1.0/(i+1.4))
     r=cv2.resize(r*fall*(0.8+0.2*math.sin(t*.5)),(W,H),interpolation=cv2.INTER_CUBIC)
     r=cv2.GaussianBlur(r,(0,0),10)
-    img+=r[...,None]*np.array([170,130,55],np.float32)*1.0
+    img+=r[...,None]*np.array([170,130,55],np.float32)*0.5
     # particles
     sharp=np.zeros((H//2,W//2,3),np.float32);soft=np.zeros_like(sharp)
     for i in range(N):
@@ -92,7 +103,7 @@ def render(t):
     soft=cv2.GaussianBlur(soft,(0,0),7)
     sharp=cv2.addWeighted(sharp,1,cv2.GaussianBlur(sharp,(0,0),4),1.6,0)
     img+=cv2.resize(soft+sharp,(W,H),interpolation=cv2.INTER_LINEAR)
-    img*=vig
+    img*=vig*(1-0.28*np.exp(-((fx/0.75)**2+((fy-0.1)/0.42)**2))[...,None])
     # text
     a,b=scene_alpha(t)
     def comp(L,G,sc,al,t0,gap,drift):
@@ -117,14 +128,17 @@ def render(t):
     img=img*(1-BM[...,None]*da)+BM[...,None]*da*gold
     # frame
     return np.clip(img,0,255).astype(np.uint8)
+def rf(f):return render(f/FPS).tobytes()
 if __name__=='__main__':
     if len(sys.argv)>1:
         for tt in sys.argv[1:]:
             cv2.imwrite(f'/tmp/claude-0/s/263837048248/scratchpad/prev_{tt}.png',render(float(tt))[:,:,::-1])
         sys.exit()
+    import multiprocessing as mp
     p=subprocess.Popen(['ffmpeg','-y','-loglevel','error','-f','rawvideo','-pix_fmt','rgb24','-s',f'{W}x{H}','-r',str(FPS),'-i','-',
       '-c:v','libx264','-preset','medium','-crf','16','-pix_fmt','yuv420p','-movflags','+faststart','nuroniylar_zastavka.mp4'],stdin=subprocess.PIPE)
-    for f in range(FPS*DUR):
-        p.stdin.write(render(f/FPS).tobytes())
-        if f%60==0:print(f,flush=True)
+    with mp.Pool(4) as pool:
+        for f,fr in enumerate(pool.imap(rf,range(FPS*DUR),chunksize=3)):
+            p.stdin.write(fr)
+            if f%60==0:print(f,flush=True)
     p.stdin.close();p.wait()
